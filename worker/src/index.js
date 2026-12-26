@@ -387,9 +387,33 @@ async function builds() {
   return Array.isArray(listed?.builds) ? listed.builds : [];
 }
 
+// GitHub's download host now and then rate-limits (429) or times out (522) the shared Workers
+// egress. Each look is tried a few times with a short pause, and names this service.
+const DOWNLOAD_TRIES = 4;
+const DOWNLOAD_UA = { "User-Agent": "starling-compile" };
+
+async function downloadFetch(url, init = {}) {
+  let last;
+  for (let attempt = 0; attempt < DOWNLOAD_TRIES; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+    try {
+      const response = await fetch(url, {
+        ...init,
+        headers: { ...DOWNLOAD_UA, ...(init.headers ?? {}) },
+      });
+      if (response.status !== 429 && response.status < 500) return response;
+      last = response;
+    } catch (error) {
+      last = error;
+    }
+  }
+  if (last instanceof Response) return last;
+  throw last;
+}
+
 /** Whether release `tag` has an asset `name`, from its download (no API call): GitHub sends it on. */
 async function there(tag, name) {
-  const response = await fetch(`${downloads()}/${tag}/${name}`, { method: "HEAD", redirect: "manual" });
+  const response = await downloadFetch(`${downloads()}/${tag}/${name}`, { method: "HEAD", redirect: "manual" });
   if (response.status === 404) return false;
   if (response.status < 400) return true;
   throw new Error(`${tag}/${name}: ${response.status}`);
@@ -397,7 +421,7 @@ async function there(tag, name) {
 
 /** The JSON asset `name` of release `tag`, or null when it is not there. */
 async function jsonIn(tag, name, init = {}) {
-  const response = await fetch(`${downloads()}/${tag}/${name}`, { redirect: "follow", ...init });
+  const response = await downloadFetch(`${downloads()}/${tag}/${name}`, { redirect: "follow", ...init });
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`${tag}/${name}: ${response.status}`);
   return response.json();
@@ -470,7 +494,7 @@ async function library(job, request) {
   const name = `${job}.so`;
   const from = /^bytes=(\d+)-$/.exec(request.headers.get("Range") ?? "");
   if (from && Number(from[1]) > 0) {
-    const shard = await fetch(`${downloads()}/${shardOf(name)}/${name}`, { method: "HEAD", redirect: "follow" });
+    const shard = await downloadFetch(`${downloads()}/${shardOf(name)}/${name}`, { method: "HEAD", redirect: "follow" });
     const tag = shard.status === 404 ? RESULTS : shardOf(name);
     return new Response(null, { status: 302, headers: { Location: `${downloads()}/${tag}/${name}` } });
   }
@@ -495,7 +519,7 @@ function shardOf(name) {
 /** One of a build's files: in its shard, or in `results`, where the first evening's builds are. */
 async function fetchResult(name) {
   for (const tag of [shardOf(name), RESULTS]) {
-    const response = await fetch(`${downloads()}/${tag}/${name}`, { redirect: "follow" });
+    const response = await downloadFetch(`${downloads()}/${tag}/${name}`, { redirect: "follow" });
     if (response.status !== 404) return response;
   }
   return new Response("Not Found", { status: 404 });

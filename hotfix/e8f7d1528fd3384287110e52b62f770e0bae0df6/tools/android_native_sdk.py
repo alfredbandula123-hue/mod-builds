@@ -708,6 +708,27 @@ def retarget(mod_id: str, work: Path) -> list[str]:
         return f'{match.group(1)}"{path}"'
 
     text = re.sub(r'(?m)^(\s*file\s*=\s*)"(crates/[^"]+)"', file_line, text)
+    # Supercam 1.0.3's settings card hooks the old options page's private methods, which this game build does
+    # not copy for mods. Leave its card rows and module out: Sunrise's own native settings page shows the same
+    # registered settings, and the mod's setting_changed hook and FOV tick glue still run.
+    if mod_id == "supercam":
+        blocks = re.split(r"(?m)^(?=\[\[native\.)", text)
+        kept = []
+        dropped = []
+        for block in blocks:
+            if block.startswith("[[native.mixin]]") and any(
+                    f'target = "{target}"' in block for target in unplaced):
+                dropped.append("mixin")
+                continue
+            if block.startswith("[[native.module]]") and re.search(r'(?m)^\s*id\s*=\s*"card"\s*$', block):
+                dropped.append("card module")
+                continue
+            kept.append(block)
+        if dropped:
+            text = "".join(kept)
+            unplaced = [target for target in unplaced if target not in text]
+            print(f"mods: {mod_id}: {', '.join(dropped)} left out: the options page methods are not copyable in "
+                  f"this build; Sunrise's built-in settings page is used")
     # Bindings' types and the rest: the crates under their Sunrise names, and the old game type name.
     text = HORIZON_CRATE.sub("sunrise_", text)
     text = text.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")
@@ -737,6 +758,10 @@ def legacy_sources(work: Path) -> None:
         rewritten = code.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")
         rewritten = rewritten.replace("crate::game::Game", "crate::game::ClientGame")
         rewritten = rewritten.replace("use super::Game;", "use super::ClientGame;")
+        if "use super::ClientGame;" in rewritten or "crate::game::ClientGame" in rewritten:
+            rewritten = re.sub(r"\bgame\.settings\b", "game.client.settings", rewritten)
+            rewritten = rewritten.replace("Game::options_path()",
+                                          "sunrise_gameplay_common::game::options_path()")
         if "Button::new" in rewritten:
             rewritten = re.sub(r"\bstate\.label(\s*=)", r"state.message\1", rewritten)
         if rewritten != code:

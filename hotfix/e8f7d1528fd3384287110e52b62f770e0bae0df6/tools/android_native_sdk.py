@@ -773,7 +773,9 @@ def legacy_sources(work: Path) -> None:
         code = source.read_text(encoding="utf-8")
         rewritten = code.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")
         rewritten = rewritten.replace("crate::game::Game", "crate::game::ClientGame")
-        rewritten = rewritten.replace("use super::Game;", "use super::ClientGame;")
+        if "use super::Game;" in rewritten:
+            rewritten = rewritten.replace("use super::Game;", "use super::ClientGame;")
+            rewritten = re.sub(r"\bGame\b", "ClientGame", rewritten)
         if "use super::ClientGame;" in rewritten or "crate::game::ClientGame" in rewritten:
             rewritten = re.sub(r"\bgame\.settings\b", "game.client.settings", rewritten)
             rewritten = rewritten.replace("Game::options_path()",

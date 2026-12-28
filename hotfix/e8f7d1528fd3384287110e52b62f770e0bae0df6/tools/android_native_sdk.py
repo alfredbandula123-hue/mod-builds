@@ -729,6 +729,22 @@ def retarget(mod_id: str, work: Path) -> list[str]:
             unplaced = [target for target in unplaced if target not in text]
             print(f"mods: {mod_id}: {', '.join(dropped)} left out: the options page methods are not copyable in "
                   f"this build; Sunrise's built-in settings page is used")
+        # `turn_player` now returns bool (true when the player was turned) and names its deltas
+        # dx/dy; the old HEAD helper returned ControlFlow<()> and used xo/yo.
+        blocks = re.split(r"(?m)^(?=\[\[native\.)", text)
+        for i, block in enumerate(blocks):
+            if block.startswith("[[native.mixin]]") and "::turn_player\"" in block:
+                block = block.replace('value = "xo"', 'value = "dx"')
+                block = block.replace('value = "yo"', 'value = "dy"')
+                blocks[i] = block
+        text = "".join(blocks)
+        turn_helper = work / "src" / "mixins" / "turn.rs"
+        if turn_helper.is_file():
+            code = turn_helper.read_text(encoding="utf-8")
+            fixed = code.replace("ControlFlow<()>", "ControlFlow<bool>")
+            fixed = fixed.replace("ControlFlow::Break(())", "ControlFlow::Break(true)")
+            if fixed != code:
+                turn_helper.write_text(fixed, encoding="utf-8")
     # Bindings' types and the rest: the crates under their Sunrise names, and the old game type name.
     text = HORIZON_CRATE.sub("sunrise_", text)
     text = text.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")

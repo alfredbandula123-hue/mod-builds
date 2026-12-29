@@ -801,6 +801,33 @@ def retarget(mod_id: str, work: Path) -> list[str]:
 def legacy_sources(work: Path) -> None:
     """Old Sunrise sources brought to names this build has: the game type `Game` is `ClientGame` now, and
     `ButtonState.label` is `ButtonState.message` (Pingwheel 0.5.5 and earlier assign `state.label = ...`)."""
+    if work.name == "frontier":
+        # Frontier 1.0.4's native helper used the Nov 26 game internals: the client fields moved under
+        # `game.client`, `Screen` lives in gameplay-common, and mob models are per-kind visuals now.
+        for source in (work / "src" / "native").rglob("*.rs"):
+            text = source.read_text(encoding="utf-8")
+            fixed = text
+            fixed = fixed.replace("use super::{Game, Screen};",
+                                  "use super::ClientGame;\nuse sunrise_gameplay_common::game::Screen;")
+            fixed = fixed.replace("use super::Game;", "use super::ClientGame;")
+            fixed = fixed.replace("super::Screen::", "Screen::")
+            fixed = fixed.replace("game.screen", "game.client.screen")
+            fixed = fixed.replace("game.ui.options", "game.client.chat_ui.options")
+            fixed = fixed.replace("game.gui.", "game.client.gui.")
+            fixed = fixed.replace("game.cursor.", "game.client.cursor.")
+            fixed = fixed.replace("game.settings", "game.client.settings")
+            old_body = ("    let (model_key, texture) = sunrise_client::mobs::render::body(m);\n"
+                        "    let id = m.kind.id.as_str();\n")
+            new_body = ("    let models = game.client_res().client_mob_models();\n"
+                        "    let id = m.kind.id.as_str();\n"
+                        "    let Some(visuals) = models.get(id) else { return Face::None };\n"
+                        "    let (model_key, texture) = sunrise_client::mobs::render::body(m, visuals);\n")
+            if old_body in fixed:
+                fixed = fixed.replace(old_body, new_body)
+            fixed = fixed.replace("m.kind.layer(&model_key).unwrap_or(&m.kind.model)",
+                                  "visuals.layer(&model_key).unwrap_or(&visuals.model)")
+            if fixed != text:
+                source.write_bytes(fixed.encode("utf-8"))
     for source in (work / "src").rglob("*.rs"):
         code = source.read_text(encoding="utf-8")
         rewritten = code.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")

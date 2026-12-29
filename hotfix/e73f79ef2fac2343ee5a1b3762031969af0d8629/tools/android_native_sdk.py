@@ -825,6 +825,15 @@ def legacy_sources(work: Path) -> None:
             fixed = re.sub(r"\bgame\.(mobs|item_frames|paintings|armor_stands|cushions|boats|carts|dropped)\b",
                            r"game.entities.\1", fixed)
             fixed = fixed.replace("game.res.mob_data().cem", "game.client_res().client_mob_data().cem")
+            # Entity position and id moved into `core` (`EntityCore`).
+            fixed = fixed.replace("let p = m.position;", "let p = m.core.position;")
+            fixed = fixed.replace("players.get(&m.id)", "players.get(&m.core.id)")
+            fixed = fixed.replace('[s.position.x, s.position.y, s.position.z], "minecraft:armor_stand"',
+                                  '[s.core.position.x, s.core.position.y, s.core.position.z], "minecraft:armor_stand"')
+            fixed = fixed.replace('b.position.', 'b.core.position.')
+            fixed = fixed.replace('[m.position.x, m.position.y, m.position.z], "minecraft:minecart"',
+                                  '[m.core.position.x, m.core.position.y, m.core.position.z], "minecraft:minecart"')
+            fixed = fixed.replace("i.position.", "i.core.position.")
             old_body = ("    let (model_key, texture) = sunrise_client::mobs::render::body(m);\n"
                         "    let id = m.kind.id.as_str();\n")
             new_body = ("    let models = game.client_res().client_mob_models();\n"

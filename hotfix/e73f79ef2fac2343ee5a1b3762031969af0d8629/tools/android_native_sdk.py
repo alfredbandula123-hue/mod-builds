@@ -808,8 +808,8 @@ def legacy_sources(work: Path) -> None:
             text = source.read_text(encoding="utf-8")
             fixed = text
             fixed = fixed.replace("use super::{Game, Screen};",
-                                  "use super::ClientGame;\nuse sunrise_gameplay_common::game::Screen;")
-            fixed = fixed.replace("use super::Game;", "use super::ClientGame;")
+                                  "use super::ClientGame as Game;\nuse sunrise_gameplay_common::game::Screen;")
+            fixed = fixed.replace("use super::Game;", "use super::ClientGame as Game;")
             fixed = fixed.replace("super::Screen::", "Screen::")
             fixed = fixed.replace("game.screen", "game.client.screen")
             fixed = fixed.replace("game.ui.options", "game.client.chat_ui.options")

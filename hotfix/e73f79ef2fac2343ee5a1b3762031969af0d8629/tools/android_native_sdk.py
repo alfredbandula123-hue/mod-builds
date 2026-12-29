@@ -803,19 +803,28 @@ def legacy_sources(work: Path) -> None:
     `ButtonState.label` is `ButtonState.message` (Pingwheel 0.5.5 and earlier assign `state.label = ...`)."""
     if work.name == "frontier":
         # Frontier 1.0.4's native helper used the Nov 26 game internals: the client fields moved under
-        # `game.client`, `Screen` lives in gameplay-common, and mob models are per-kind visuals now.
+        # `game.client`, `Screen` lives in gameplay-common, entities moved under `game.entities`, and mob
+        # models are per-kind visuals now.
         for source in (work / "src" / "native").rglob("*.rs"):
             text = source.read_text(encoding="utf-8")
             fixed = text
             fixed = fixed.replace("use super::{Game, Screen};",
                                   "use super::ClientGame as Game;\nuse sunrise_gameplay_common::game::Screen;")
             fixed = fixed.replace("use super::Game;", "use super::ClientGame as Game;")
-            fixed = fixed.replace("super::Screen::", "Screen::")
+            fixed = fixed.replace("super::Screen::", "sunrise_gameplay_common::game::Screen::")
             fixed = fixed.replace("game.screen", "game.client.screen")
             fixed = fixed.replace("game.ui.options", "game.client.chat_ui.options")
             fixed = fixed.replace("game.gui.", "game.client.gui.")
             fixed = fixed.replace("game.cursor.", "game.client.cursor.")
-            fixed = fixed.replace("game.settings", "game.client.settings")
+            fixed = re.sub(r"\bgame(\s*)\.settings\b", r"game\1.client.settings", fixed)
+            fixed = fixed.replace("game.keys.", "game.client.keys.")
+            fixed = fixed.replace("game.physical_keys", "game.client.physical_keys")
+            fixed = fixed.replace("game.mod_screen.is_none()", "game.mod_screen().is_none()")
+            fixed = fixed.replace("game.debug", "game.client.debug")
+            fixed = fixed.replace("game.pause_menu", "game.client.pause_menu")
+            fixed = re.sub(r"\bgame\.(mobs|item_frames|paintings|armor_stands|cushions|boats|carts|dropped)\b",
+                           r"game.entities.\1", fixed)
+            fixed = fixed.replace("game.res.mob_data().cem", "game.client_res().client_mob_data().cem")
             old_body = ("    let (model_key, texture) = sunrise_client::mobs::render::body(m);\n"
                         "    let id = m.kind.id.as_str();\n")
             new_body = ("    let models = game.client_res().client_mob_models();\n"

@@ -407,7 +407,7 @@ def build_one(row, mods, source, result, build, profile):
             return said(result, job, {**status, "state": "failed", "error": "The build took too long.", "settled": False})
         if done.returncode != 0:
             said_by = done.stdout + "\n" + done.stderr
-            print(said_by[-4000:], flush=True)
+            print(said_by[-20000:], flush=True)
             # Cargo's own error lines first: the game shows the answer's first line, and the end of the output
             # is Python's traceback around the failed command (a phone showed ")))", 2026-11-20).
             errors = [line for line in said_by.splitlines() if line.startswith("error")]

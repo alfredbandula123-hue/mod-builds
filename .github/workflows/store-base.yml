@@ -14,6 +14,9 @@ on:
       build:
         description: The game build (the full commit the APK is built from)
         required: true
+      repo:
+        description: The game repository (owner/name) that holds the commit
+        default: starling-client/starling
       abi:
         description: The ABI
         default: arm64-v8a
@@ -37,6 +40,7 @@ jobs:
     timeout-minutes: 240
     env:
       BUILD: ${{ inputs.build }}
+      GAME_REPO: ${{ inputs.repo }}
       ABI: ${{ inputs.abi }}
       PROFILE: ${{ inputs.profile }}
       APK: ${{ inputs.apk }}

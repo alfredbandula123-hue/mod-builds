@@ -109,22 +109,22 @@ def wrap_ok_field(orig: str, field: str, kind: str) -> str:
     m = re.search(rf"(\b{field}\s*:\s*)\|([^|]*)\|", masked)
     if not m:
         return orig
-    params = [p.split(":")[0].strip() for p in split_params(orig[m.start(2):m.end(2)]) if p.strip()]
+    raw = [p for p in split_params(orig[m.start(2):m.end(2)]) if p.strip()]
+    params = [p.split(":")[0].strip() for p in raw]
     if not params:
+        raw = ["_v" if field == "encode" else "_c"]
         params = ["_v" if field == "encode" else "_c"]
     have_ctx = params[-1] in ("_ctx", "ctx", "cx")
     edits = []
     if field == "encode":
         if not have_ctx:
-            if len(params) >= 2:
-                new_params = f"{params[0]}, _ctx, {', '.join(params[1:])}"
+            if len(raw) >= 2:
+                new_params = f"{raw[0]}, _ctx, {', '.join(raw[1:])}"
             elif kind == "sync":
-                new_params = f"{params[0]}, _ctx, _initial"
+                new_params = f"{raw[0]}, _ctx, _initial"
             else:
-                new_params = f"{params[0]}, _ctx"
+                new_params = f"{raw[0]}, _ctx"
             edits.append((m.start(2), m.end(2), new_params))
-            head_end = m.end() + (len(new_params) - (m.end(2) - m.start(2)))
-            base = m.start()
             # Wrap Ok(..) at the start of the closure expression, where it is a return value.
             om = re.search(r"Ok\s*\(", masked[m.end():])
             if om:
@@ -137,7 +137,7 @@ def wrap_ok_field(orig: str, field: str, kind: str) -> str:
                         edits.append((close - 1, close - 1, ")"))
     elif field == "decode":
         if not have_ctx:
-            edits.append((m.start(2), m.end(2), f"{params[0]}, _ctx"))
+            edits.append((m.start(2), m.end(2), f"{raw[0]}, _ctx"))
     for start, end, text in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
         orig = orig[:start] + text + orig[end:]
     return orig
@@ -241,6 +241,16 @@ def rewrite_sunrise_ids(text: str) -> str:
          lambda m, o: f"{m.group(1)}.as_deref() {m.group(2)} Some({m.group(3)})"),
         (re.compile(r"map_or\(\s*String::new\(\)\s*,\s*\|(\w+)\|\s*(\w+\.id\([^)]*\))\s*\)"),
          lambda m, o: f"map_or(String::new(), |{m.group(1)}| {m.group(2)}.map(|__id| __id.to_string()).unwrap_or_default())"),
+        (re.compile(rf"(\blet\s+\w+\s*(?::[^=]+)?=\s*[^;\n]*?\.id\(\s*{ID_ARG}\s*\))(\s*;)"),
+         lambda m, o: f"{m.group(1)}.map(|__id| __id.to_string()).unwrap_or_default(){m.group(2)}"),
+        (re.compile(rf"(?<![.\w])(==|!=)\s*([A-Za-z_][\w.?()&*]*\.id\(\s*{ID_ARG}\s*\))(?!\s*\.(?:as_|unwrap|map|is_|to_|and_then|or_))"),
+         lambda m, o: f"{m.group(1)} {m.group(2)}.as_deref().unwrap_or(\"\")"),
+        (re.compile(rf"(?<![&\w])&([A-Za-z_][\w.?()&*]*\.id\(\s*{ID_ARG}\s*\))(?!\s*\.(?:as_|unwrap|map|is_|to_|and_then|or_))"),
+         lambda m, o: f"{m.group(1)}.as_deref().unwrap_or(\"\")"),
+        (re.compile(rf"(\.id\(\s*{ID_ARG}\s*\))\s*\.map\(\s*str::to_owned\s*\)"),
+         lambda m, o: f"{m.group(1)}.map(|__id| __id.to_string())"),
+        (re.compile(rf"\.(map|and_then)\(\|(\w+)\|\s*\2\.id\(\s*({ID_ARG})\s*\)\s*\)"),
+         lambda m, o: f".and_then(|{m.group(2)}| {m.group(2)}.id({m.group(3)}).map(|__id| __id.to_string()))"),
     ]
     for pat, fn in patterns:
         def repl(m, _orig, fn=fn):
@@ -260,9 +270,27 @@ def rewrite_sunrise_ids(text: str) -> str:
     return text
 
 
+def rewrite_creative_tab(text: str) -> str:
+    """Old creative-tab edit handle (`event.edit`) over this API's `event.output`."""
+    if "CreativeTabEdit" not in text and "event.edit" not in text and ".edit" not in text:
+        return text
+    if "BuildCreativeModeTabContentsEvent" not in text and "CreativeTabEdit" not in text:
+        return text
+    out = re.sub(r"\bevent\s*\.\s*edit\b", "event.output", text)
+    out = re.sub(r"(\b\w+)\s*\.\s*edit\b(?=\s*\.\s*(?:remove_if|insert|remove))", r"\1.output", out)
+    # Old `remove_if(host, visibility, |s| ...)`; new `remove_if(visibility, &mut |s| ...)`.
+    out = re.sub(r"\.remove_if\s*\(\s*[A-Za-z_]\w*\s*,\s*", ".remove_if(", out)
+    out = re.sub(r"(\.remove_if\s*\(\s*[^,]+,\s*)(\|)", r"\1&mut \2", out)
+    # Old `CreativeTabEdit` parameter and `insert(host, ...)`.
+    out = re.sub(r"\bedit\s*:\s*(?:mod_api::)?CreativeTabEdit\b", "edit: &mut dyn mod_api::CreativeTabOutput", out)
+    out = re.sub(r"(\bedit\s*\.\s*insert\s*\(\s*)[A-Za-z_]\w*\s*,\s*", r"\1", out)
+    return out
+
+
 def _parse_old_static(body: str) -> dict:
     fields = {}
-    masked = mask_code(body)
+    # Comments blanked, strings kept: the field-name regex must stop before a string value.
+    masked = mask_comments(body)
     for name in ("namespace", "name", "default", "codec", "copy_on_death", "sync"):
         m = re.search(rf"\b{name}\s*:\s*", masked)
         if not m:
@@ -299,21 +327,41 @@ def rewrite_old_attachments_file(text: str) -> str:
 
     extra = []
     regs = {}
-    static_pat = re.compile(
-        r"(?:#\[[^\]]*\]\s*)*static\s+(\w+)\s*:\s*(?:mod_api::)?AttachmentType\s*<\s*([^;=]+?)\s*>\s*=\s*"
-        r"(?:mod_api::)?AttachmentType\s*\{")
     masked = mask_code(text)
     out, pos, idx = [], 0, 0
-    for m in static_pat.finditer(masked):
-        out.append(text[pos:m.start()])
-        brace = m.end() - 1
+    head_pat = re.compile(r"\bstatic\s+(\w+)\s*:\s*(?:mod_api::)?AttachmentType\s*<")
+    for hm in head_pat.finditer(masked):
+        if hm.start() < pos:
+            continue
+        # Balance the type's angle brackets (the type can hold `[i32; 3]`, `Vec<Option<T>>`, ...).
+        angle_open = hm.end() - 1
+        depth, i = 0, angle_open
+        while i < len(masked):
+            if masked[i] == "<":
+                depth += 1
+            elif masked[i] == ">":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if i >= len(masked):
+            continue
+        ty = text[angle_open + 1:i].strip()
+        rest = re.match(r"\s*=\s*(?:mod_api::)?AttachmentType\s*\{", masked[i + 1:])
+        if not rest:
+            continue
+        brace = i + 1 + rest.end() - 1
         close = matched(masked, brace, "{", "}")
+        if close > len(text) or not text[brace:close].endswith("}"):
+            continue
+        out.append(text[pos:hm.start()])
         body = text[brace + 1:close - 1]
-        name, ty = m.group(1), m.group(2).strip()
+        name = hm.group(1)
         fields = _parse_old_static(body)
-        ns, nm = fields.get("namespace", '""').strip('"'), fields.get("name", '""').strip('"')
+        ns = fields.get("namespace", '""').strip().strip('"')
+        nm = fields.get("name", '""').strip().strip('"')
         att_id = f"{ns}:{nm}"
-        default = fields.get("default", "Default::default")
+        default = fields.get("default", "Default::default").strip()
         copy_on_death = fields.get("copy_on_death", "false").strip() == "true"
         sync = fields.get("sync", "false").strip() == "true"
         codec_field = fields.get("codec", "None").strip()
@@ -377,7 +425,7 @@ def rewrite_old_attachments_file(text: str) -> str:
                             f"-> Result<Option<mod_api::Compound>, mod_api::AttachmentError> {{ ({efn})(__v, __ctx) }}\n")
         replacement = (f"static {name}: crate::starling_compat::OldAttachment<{ty}> = "
                        f"crate::starling_compat::OldAttachment {{ id: \"{att_id}\", default: {default}, "
-                       f"copy_on_death: {str(copy_on_death).lower()}, sync: {str(sync).lower()} }};")
+                       f"copy_on_death: {str(copy_on_death).lower()}, sync: {str(sync).lower()} }}")
         out.append(replacement)
         pos = close
         regs[att_id] = (name, codec_expr)
@@ -393,7 +441,16 @@ def rewrite_old_attachments_file(text: str) -> str:
             f"crate::starling_compat::register_old_attachment(&mut *{m.group(1)}, &{name}, {codec_expr})",
             mask=mask_comments)
 
-    # Old joined-entity event had `entity: u32`; it is `subject: EntityRef` now.
+    # Old joined-entity event had `entity: u32`; it is `subject: EntityRef` now. Change it only
+    # inside the `entity_join_level` hook body, not in other hook events that still have `entity`.
     if "EntityJoinLevelEvent" in text:
-        text = re.sub(r"\bevent\.entity\b", "event.subject.id()", text)
+        masked_now = mask_code(text)
+        for fm in re.finditer(r"\bfn\s+entity_join_level\s*\(", masked_now):
+            brace = masked_now.find("{", fm.end())
+            if brace < 0:
+                continue
+            close = matched(masked_now, brace, "{", "}")
+            body = text[brace:close]
+            fixed = re.sub(r"\bevent\.entity\b", "event.subject.id()", body)
+            text = text[:brace] + fixed + text[close:]
     return text + "".join(extra)

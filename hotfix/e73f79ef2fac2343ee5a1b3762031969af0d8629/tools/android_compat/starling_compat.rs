@@ -358,7 +358,7 @@ pub fn register_old_attachment<T: Send + Sync + 'static>(
     r: &mut dyn mod_api::Registrar,
     old: &OldAttachment<T>,
     codec: Option<mod_api::AttachmentCodec<T>>,
-) -> Result<(), mod_api::AttachmentError> {
+) -> Result<(), String> {
     let mut descriptor = mod_api::AttachmentDescriptor::new(old.id, old.default);
     if let Some(codec) = codec {
         descriptor = descriptor.serialize(codec);
@@ -437,5 +437,48 @@ impl StarlingBlockTags for dyn mod_api::Host + '_ {
         let id = mod_api::Identifier::parse(tag).ok()?;
         let key = mod_api::Tags::key(tags, &id)?;
         mod_api::Tags::block_in_tag(tags, block, key.typed())
+    }
+}
+
+
+/// Old `entity.passengers(host)`: the passengers of an entity as a vector.
+pub trait StarlingPassengers {
+    fn passengers(self, host: &dyn mod_api::Host) -> Option<Vec<mod_api::EntityRef>>;
+}
+
+impl StarlingPassengers for mod_api::EntityRef {
+    fn passengers(self, host: &dyn mod_api::Host) -> Option<Vec<mod_api::EntityRef>> {
+        let mut out = Vec::new();
+        self.visit_passengers(host, &mut |entity| {
+            out.push(entity);
+            core::ops::ControlFlow::Continue(())
+        })
+        .ok()?;
+        Some(out)
+    }
+}
+
+/// Old `host.summon(dimension, kind, pos, nbt)` over this API's `level` + `level_summon`.
+pub trait StarlingSummon {
+    fn summon(
+        &mut self,
+        dimension: &str,
+        kind: &str,
+        pos: [f64; 3],
+        nbt: mod_api::Compound,
+    ) -> Option<u32>;
+}
+
+impl StarlingSummon for dyn mod_api::ServerHost + '_ {
+    fn summon(
+        &mut self,
+        dimension: &str,
+        kind: &str,
+        pos: [f64; 3],
+        nbt: mod_api::Compound,
+    ) -> Option<u32> {
+        let level = self.level(dimension)?;
+        let entity = self.level_summon(level, kind, pos, nbt).ok()??;
+        Some(entity.id())
     }
 }

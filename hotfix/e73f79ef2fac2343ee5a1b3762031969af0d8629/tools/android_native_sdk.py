@@ -969,6 +969,7 @@ def legacy_sources(work: Path) -> None:
         rewritten = rewrite_attachment_codecs(rewritten)
         rewritten = source_compat.rewrite_sunrise_ids(rewritten)
         rewritten = source_compat.rewrite_old_attachments_file(rewritten)
+        rewritten = source_compat.rewrite_creative_tab(rewritten)
         rewritten = rewritten.replace("Game::options_path()",
                                       "sunrise_gameplay_common::game::options_path()")
         if "use super::Game;" in rewritten:

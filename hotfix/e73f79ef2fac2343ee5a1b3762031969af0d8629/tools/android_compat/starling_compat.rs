@@ -585,6 +585,7 @@ pub struct ScreenEvent<'a> {
 
 pub struct ScreenDrawEvent<'a> {
     pub origin: [f32; 2],
+    pub pointer: [i32; 2],
     pub data: &'a [i32],
     pub draw: &'a mut dyn mod_api::DrawContext,
 }
@@ -633,7 +634,7 @@ pub fn old_menu_screen_factory<P: OldMenuScreen>(
         };
         let draw_part = part.clone();
         let screen = mod_api::MenuScreen::new(layout).with_draw(move |host, frame, ctx| {
-            let mut ev = ScreenDrawEvent { origin: frame.origin, data: frame.data, draw: ctx };
+            let mut ev = ScreenDrawEvent { origin: frame.origin, pointer: frame.pointer, data: frame.data, draw: ctx };
             draw_part.screen_draw(host, &mut ev);
         });
         let click_part = part.clone();
@@ -651,5 +652,187 @@ pub fn old_menu_screen_factory<P: OldMenuScreen>(
             tip_part.screen_tooltip(host, &mut ev);
         });
         Some(screen)
+    }
+}
+
+// ---- legacy block-entity and menu host helpers ----
+
+pub struct OldBlockEntityEntity {
+    pub nbt: mod_api::Compound,
+    pub items: Vec<Option<mod_api::ItemStack>>,
+    pub data: Vec<i32>,
+    pub __original_nbt: mod_api::Compound,
+    pub __entity_ref: mod_api::BlockEntityRef,
+}
+
+pub struct OldBlockEntityTickEvent {
+    pub pos: [i32; 3],
+    pub kind: mod_api::BlockEntityTypeKey,
+    pub entity: OldBlockEntityEntity,
+}
+
+pub fn old_block_entity_tick_event(event: &mut mod_api::BlockEntityTickEvent<'_>) -> OldBlockEntityTickEvent {
+    let pos = event.subject.with_view(|v| v.position()).unwrap_or([0, 0, 0]);
+    let nbt = event.subject.with_view(|v| v.nbt().clone()).unwrap_or_default();
+    let item_slots = event.subject.with_view(|v| v.item_slots()).unwrap_or(0);
+    let mut items = Vec::with_capacity(item_slots);
+    for i in 0..item_slots {
+        let item = event.subject.with_view(|v| v.item_slot(i as u32).and_then(|s| s.to_owned()));
+        items.push(item);
+    }
+    let data = event.subject.with_view(|v| v.data_slots().to_vec()).unwrap_or_default();
+    let entity_ref = event.subject.handle();
+    OldBlockEntityTickEvent {
+        pos,
+        kind: event.kind,
+        entity: OldBlockEntityEntity {
+            nbt: nbt.clone(),
+            items,
+            data,
+            __original_nbt: nbt,
+            __entity_ref: entity_ref,
+        },
+    }
+}
+
+pub fn write_back_old_block_entity_tick_event(event: &mut mod_api::BlockEntityTickEvent<'_>, old: &OldBlockEntityTickEvent) {
+    event.subject.with_view(|v| {
+        for (i, item) in old.entity.items.iter().enumerate() {
+            let _ = v.set_item_slot(i as u32, item.clone());
+        }
+        v.set_data_slots(&old.entity.data);
+        for (key, value) in old.entity.nbt.iter() {
+            if old.entity.__original_nbt.get(key) != Some(value) {
+                v.set_nbt(key.clone(), Some(value.clone()));
+            }
+        }
+        for (key, _) in old.entity.__original_nbt.iter() {
+            if !old.entity.nbt.contains_key(key) {
+                v.set_nbt(key.clone(), None);
+            }
+        }
+    });
+}
+
+pub fn sync_old_block_entity(host: &mut dyn mod_api::ServerHost, event: &OldBlockEntityTickEvent) {
+    let _ = event.entity.__entity_ref.sync(host);
+}
+
+pub struct OldMenuButtonEvent<'a> {
+    pub menu: &'a str,
+    pub block: Option<&'a str>,
+    pub context: &'a mod_api::item::menu::MenuButtonContext,
+    pub entity: OldBlockEntityEntity,
+    pub carried: &'a mut Option<mod_api::ItemStack>,
+}
+
+pub fn old_menu_button_event<'a>(event: &'a mut mod_api::MenuButtonEvent<'_>) -> OldMenuButtonEvent<'a> {
+    let nbt = event.subject.with_view(|v| v.nbt().clone()).unwrap_or_default();
+    let item_slots = event.subject.with_view(|v| v.item_slots()).unwrap_or(0);
+    let mut items = Vec::with_capacity(item_slots);
+    for i in 0..item_slots {
+        let item = event.subject.with_view(|v| v.item_slot(i as u32).and_then(|s| s.to_owned()));
+        items.push(item);
+    }
+    let data = event.subject.with_view(|v| v.data_slots().to_vec()).unwrap_or_default();
+    let entity_ref = event.subject.handle();
+    OldMenuButtonEvent {
+        menu: event.menu,
+        block: event.block,
+        context: event.context,
+        entity: OldBlockEntityEntity {
+            nbt: nbt.clone(),
+            items,
+            data,
+            __original_nbt: nbt,
+            __entity_ref: entity_ref,
+        },
+        carried: event.carried,
+    }
+}
+
+pub fn write_back_old_menu_button_event(event: &mut mod_api::MenuButtonEvent<'_>, old: &OldMenuButtonEvent<'_>) {
+    event.subject.with_view(|v| {
+        for (i, item) in old.entity.items.iter().enumerate() {
+            let _ = v.set_item_slot(i as u32, item.clone());
+        }
+        v.set_data_slots(&old.entity.data);
+        for (key, value) in old.entity.nbt.iter() {
+            if old.entity.__original_nbt.get(key) != Some(value) {
+                v.set_nbt(key.clone(), Some(value.clone()));
+            }
+        }
+        for (key, _) in old.entity.__original_nbt.iter() {
+            if !old.entity.nbt.contains_key(key) {
+                v.set_nbt(key.clone(), None);
+            }
+        }
+    });
+}
+
+// legacy menu host shims
+pub trait StarlingLegacyMenus {
+    fn close_menu(&mut self, uuid: u128);
+    fn open_menu(&mut self, uuid: u128, rows: u8, title: mod_api::Text, items: Vec<Option<mod_api::ItemStack>>, replace: mod_api::MenuReplace) -> Option<i32>;
+    fn menu(&mut self, uuid: u128, window: i32) -> Option<mod_api::MenuRef>;
+    fn menu_set_items(&mut self, uuid: u128, window: i32, items: Vec<Option<mod_api::ItemStack>>);
+}
+impl StarlingLegacyMenus for dyn mod_api::ServerHost {
+    fn close_menu(&mut self, uuid: u128) {
+        if let Some(player) = self.players().server_players().into_iter().find(|p| p.uuid() == uuid) {
+            let _ = mod_api::PlayerRef::close_container(player, self);
+        }
+    }
+    fn open_menu(&mut self, uuid: u128, rows: u8, title: mod_api::Text, items: Vec<Option<mod_api::ItemStack>>, replace: mod_api::MenuReplace) -> Option<i32> {
+        let player = self.players().server_players().into_iter().find(|p| p.uuid() == uuid)?;
+        let menu = player.open_chest_menu(self, rows, title, items, replace).ok()?;
+        menu.container_id(self)
+    }
+    fn menu(&mut self, uuid: u128, window: i32) -> Option<mod_api::MenuRef> {
+        let player = self.players().server_players().into_iter().find(|p| p.uuid() == uuid)?;
+        let menu = player.container_menu(self)?;
+        if menu.container_id(self) == Some(window) { Some(menu) } else { None }
+    }
+    fn menu_set_items(&mut self, uuid: u128, window: i32, items: Vec<Option<mod_api::ItemStack>>) {
+        if let Some(player) = self.players().server_players().into_iter().find(|p| p.uuid() == uuid) {
+            if let Some(menu) = player.container_menu(self) {
+                if menu.container_id(self) == Some(window) {
+                    let _ = menu.set_items(self, items);
+                }
+            }
+        }
+    }
+}
+
+// legacy ItemPlace::stack shim
+pub trait StarlingLegacyItemPlaceStack {
+    fn stack(&self, host: &mut dyn mod_api::ServerHost) -> Option<mod_api::ItemStack>;
+}
+impl StarlingLegacyItemPlaceStack for mod_api::ItemPlace {
+    fn stack(&self, host: &mut dyn mod_api::ServerHost) -> Option<mod_api::ItemStack> {
+        self.with_stack(host, |v| v.to_owned())
+    }
+}
+
+// legacy DrawContext widget button shim
+pub trait StarlingOldWidgetButton {
+    fn widget_button(&mut self, rect: [f32; 4], text: &mod_api::Text, active: bool, hovered: bool) -> bool;
+}
+impl StarlingOldWidgetButton for dyn mod_api::DrawContext {
+    fn widget_button(&mut self, rect: [f32; 4], text: &mod_api::Text, active: bool, _hovered: bool) -> bool {
+        let color = if active { 0xFFAAAAAA } else { 0xFF666666 };
+        self.fill(rect, color);
+        let _ = self.text(&text.to_string(), [rect[0] + 2.0, rect[1] + 2.0], 0xFFFFFFFF, false);
+        true
+    }
+}
+
+// legacy EntityRef::set_velocity shim
+pub trait StarlingLegacyVelocity {
+    fn set_velocity(self, host: &mut dyn mod_api::ServerHost, velocity: [f64; 3]) -> bool;
+}
+impl StarlingLegacyVelocity for mod_api::EntityRef {
+    fn set_velocity(self, host: &mut dyn mod_api::ServerHost, velocity: [f64; 3]) -> bool {
+        self.set_delta_movement(host, velocity).is_ok()
     }
 }

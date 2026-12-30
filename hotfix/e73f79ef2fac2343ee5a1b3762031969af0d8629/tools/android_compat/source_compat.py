@@ -233,6 +233,7 @@ def rewrite_sunrise_ids(text: str) -> str:
     comments_masked = mask_comments(text)
     out, pos = [], 0
     patterns = [
+        (re.compile(r"\.as_deref\(\)\s*\.unwrap_or\(\"\\"\)"), lambda m, o: ".map(|__id| __id.to_string()).unwrap_or_default()"),
         (re.compile(rf"(\.id\(\s*{ID_ARG}\s*\))\s*\.unwrap_or_default\(\)"),
          lambda m, o: f"{m.group(1)}.as_deref().unwrap_or(\"\")"),
         (re.compile(rf"(\.id\(\s*{ID_ARG}\s*\))\s*\.as_str\(\)"),
@@ -284,6 +285,7 @@ def rewrite_creative_tab(text: str) -> str:
     # Old `CreativeTabEdit` parameter and `insert(host, ...)`.
     out = re.sub(r"\bedit\s*:\s*(?:mod_api::)?CreativeTabEdit\b", "edit: &mut dyn mod_api::CreativeTabOutput", out)
     out = re.sub(r"(\bedit\s*\.\s*insert\s*\(\s*)[A-Za-z_]\w*\s*,\s*", r"\1", out)
+    out = re.sub(r"hand::is\(host,\s*s,\s*([^)]+)\)", r"s.project().is_some_and(|__s| hand::is(host, &__s, \1))", out)
     return out
 
 
@@ -344,26 +346,57 @@ def rewrite_legacy_parts(text: str) -> str:
             block += snippet + "\n"
         block += "}\n"
         text = text[:end] + block + text[end:]
-    # Move menu_button from BlockEntityPart impls into the file's MenuPart impl.
-    for typ, open_brace, end, methods in reversed(list(_impl_blocks(text, "BlockEntityPart"))):
-        moves = [m for m in methods if m[0] in ("block_entity_ticks", "menu_button")]
-        if not moves:
+    # Adapt old BlockEntityPart methods: keep their bodies as `__old_*` helpers and add new-shaped adapters.
+    text = text.replace("fn block_entity_ticks(", "fn __old_block_entity_tick(")
+    text = text.replace("fn menu_button(", "fn __old_menu_button(")
+    # Old `use_without_item(host, event)` becomes the new `use_without_item(HostSide, event)`.
+    text = re.sub(r"(fn use_without_item\(&self,\s*)(\w+)(\s*:\s*)&mut\s+dyn\s+ServerHost",
+                  r"\1\2\3 HostSide", text)
+    # Insert the HostSide unwrap at the start of each adapted method body.
+    masked = mask_code(text)
+    for fm in re.finditer(r"\bfn\s+use_without_item\s*\(", masked):
+        brace = masked.find("{", fm.end())
+        if brace < 0:
             continue
-        snippets = []
-        for name, start, brace, mend in reversed(moves):
-            line_start = text.rfind("\n", 0, start) + 1
-            snippet = text[line_start:mend]
-            snippets.append((name, line_start, mend, snippet))
-            text = text[:line_start] + text[mend:]
-            end -= (mend - line_start)
-        menu_buttons = [sn for name, _, _, sn in reversed(snippets) if name == "menu_button"]
-        if menu_buttons:
-            menu_impls = list(_impl_blocks(text, "MenuPart"))
-            if menu_impls:
-                _, _, mend, _ = menu_impls[0]
-                text = text[:mend - 1] + "\n" + "\n".join(menu_buttons) + "\n" + text[mend - 1:]
-            else:
-                text += "\n#[allow(dead_code)]\nimpl MenuPart for " + typ + " {\n" + "\n".join(menu_buttons) + "\n}\n"
+        close = matched(masked, brace, "{", "}")
+        head = text[:brace]
+        # only patch if the signature now uses HostSide
+        if "HostSide" not in text[fm.start():brace]:
+            continue
+        pm = re.search(r"fn use_without_item\(&self,\s*(\w+)\s*:\s*HostSide", text[fm.start():brace])
+        if not pm:
+            continue
+        pname = pm.group(1)
+        insert = ("\n        let " + pname + " = match " + pname +
+                  " { HostSide::Server(host) => host, _ => return None };\n")
+        text = text[:brace + 1] + insert + text[brace + 1:]
+        masked = mask_code(text)
+    # Inject adapters into BlockEntityPart impls that kept an old helper.
+    for typ, open_brace, end, methods in reversed(list(_impl_blocks(text, "BlockEntityPart"))):
+        body = text[open_brace:end]
+        adapters = []
+        if "__old_block_entity_tick" in body:
+            adapters.append(
+                "    fn block_entity_tick(&self, event: &mut mod_api::BlockEntityTickEvent<'_>) {\n"
+                "        let mut __old_event = crate::starling_compat::old_block_entity_tick_event(event);\n"
+                "        let __host = event.subject.host();\n"
+                "        self.__old_block_entity_tick(__host, &mut __old_event);\n"
+                "        crate::starling_compat::write_back_old_block_entity_tick_event(event, &__old_event);\n"
+                "    }\n")
+        if "__old_menu_button" in body:
+            adapters.append(
+                "    fn menu_button(&self, event: &mut mod_api::MenuButtonEvent<'_>) {\n"
+                "        let mut __old_event = crate::starling_compat::old_menu_button_event(event);\n"
+                "        let __host = event.subject.host();\n"
+                "        self.__old_menu_button(__host, &mut __old_event);\n"
+                "        crate::starling_compat::write_back_old_menu_button_event(event, &__old_event);\n"
+                "    }\n")
+        if adapters:
+            # insert before the closing brace of the impl
+            text = text[:end - 1] + "\n" + "".join(adapters) + text[end - 1:]
+    # Old block-entity sync calls and field-style nbt access.
+    text = re.sub(r"\w+\.block_entity_sync\((\w+)\)", "crate::starling_compat::sync_old_block_entity(host, event)", text)
+    text = re.sub(r"\.entity\.nbt\b(?!\()", ".entity.nbt()", text)
     if screen_types:
         # Register a compat screen factory after each matching `r.menu_part(MENU, TYPE);`.
         for typ in screen_types:
@@ -542,10 +575,13 @@ def rewrite_legacy_hooks(text: str) -> str:
                     continue
         if name == "living_breathe":
             new_head = new_head.replace("&dyn LoopContext", "&mut dyn ServerHost")
+            new_head = new_head.replace("fn living_breathe(&self, _: &mut dyn ServerHost, event",
+                                       "fn living_breathe(&self, host: &mut dyn ServerHost, event")
         if new_head != head:
             edits.append((start, brace, new_head))
     for start, end, replacement in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
         body = body[:start] + replacement + body[end:]
+    text = re.sub(r"\baquatic::breathe\s*\(\s*event\s*\)", "aquatic::breathe(host, event)", text)
     return text[:open_brace] + body + text[impl_end:]
 
 
@@ -763,3 +799,48 @@ def rewrite_old_attachments_file(text: str) -> str:
             fixed = re.sub(r"\bevent\.entity\b", "event.subject.id()", body)
             text = text[:brace] + fixed + text[close:]
     return text + "".join(extra)
+
+
+def rewrite_aquatic_breathe(text: str) -> str:
+    if "pub(crate) fn breathe(event: &mut LivingBreatheEvent)" not in text:
+        return text
+    text = text.replace("pub(crate) fn breathe(event: &mut LivingBreatheEvent)",
+                        "pub(crate) fn breathe(host: &mut dyn ServerHost, event: &mut LivingBreatheEvent)")
+    text = text.replace("if of(event.kind).is_some() {",
+                        "if event.entity.kind(host).and_then(|k| k.id(host)).is_some_and(|k| of(k).is_some()) {")
+    return text
+
+
+def rewrite_mob_each_ticked(text: str) -> str:
+    if "for (&entity, &kind) in event.entities.iter().zip(event.kinds) {" not in text:
+        return text
+    text = text.replace(
+        "for (&entity, &kind) in event.entities.iter().zip(event.kinds) {",
+        "let entity = event.entity;\n    let kind = event.kind.id(host).map(|__id| __id.to_string()).unwrap_or_default();\n    {")
+    text = text.replace("pub kind: &'a str,", "pub kind: String,")
+    return text
+
+
+def rewrite_bestiary_tick(text: str) -> str:
+    if "pub fn tick(host: &mut dyn ServerHost, dimension: &str, entity: u32, kind: &str)" not in text:
+        return text
+    text = text.replace("pub fn tick(host: &mut dyn ServerHost, dimension: &str, entity: u32, kind: &str)",
+                        "pub fn tick(host: &mut dyn ServerHost, dimension: &str, entity: crate::EntityRef, kind: String)")
+    text = text.replace("ticks.entry(entity)", "ticks.entry(entity.id())")
+    text = text.replace("if !(species.wild)(entity) {", "if !(species.wild)(entity.id()) {")
+    text = text.replace("colours::look(entity)", "colours::look(entity.id())")
+    text = text.replace("host.entity(entity)", "host.entity(entity.id())")
+    return text
+
+
+def rewrite_pack_comparisons(text: str) -> str:
+    if "cursor.extract" not in text and "cursor.insert" not in text:
+        return text
+    lines = text.splitlines(keepends=True)
+    out = []
+    for line in lines:
+        if "cursor.extract" in line or "cursor.insert" in line:
+            line = line.replace("old.count()", "Ok(old.count())")
+            line = line.replace("new.count()", "Ok(new.count())")
+        out.append(line)
+    return "".join(out)

@@ -287,6 +287,153 @@ def rewrite_creative_tab(text: str) -> str:
     return out
 
 
+def clean_imports(text: str) -> str:
+    """Remove repeated names in `use mod_api::{...}` lists after renamed imports collapse."""
+    def fix(m):
+        body = m.group(2)
+        parts, depth, cur = [], 0, []
+        for ch in body:
+            if ch in "([{<":
+                depth += 1
+            elif ch in ")]}>":
+                depth -= 1
+            if ch == "," and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+        if "".join(cur).strip():
+            parts.append("".join(cur).strip())
+        seen, keep = set(), []
+        for part in parts:
+            key = " ".join(part.split())
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            keep.append(part)
+        return m.group(1) + ", ".join(keep) + m.group(3)
+    return re.sub(r"(use\s+mod_api::\{)([^}]*)(\})", fix, text)
+
+
+def rewrite_legacy_hooks(text: str) -> str:
+    """Old Sunrise `impl Hooks` shape: removed hooks, changed host params, added Flow returns."""
+    text = re.sub(r"\bTabCompleteEvent<'_>", "TabCompleteEvent<'_, '_>", text)
+    text = re.sub(r"\bLivingBreatheEvent<'_>", "LivingBreatheEvent", text)
+    m = re.search(r"\bimpl\s+Hooks\s+for\s+\w+\s*\{", mask_code(text))
+    if not m:
+        return text
+    open_brace = m.end() - 1
+    impl_end = matched(mask_code(text), open_brace, "{", "}")
+    body = text[open_brace:impl_end]
+    masked = mask_code(body)
+    # Find depth-1 methods inside the impl.
+    methods = []
+    depth, i = 0, 0
+    head_re = re.compile(r"\bfn\s+(\w+)\s*\(")
+    while i < len(masked):
+        ch = masked[i]
+        if ch == "{":
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            i += 1
+            continue
+        if depth == 1:
+            hm = head_re.match(masked, i)
+            if hm and (i == 0 or masked[i - 1] in "\n \t"):
+                sig_close = matched(masked, hm.end() - 1, "(", ")")
+                brace = masked.find("{", sig_close)
+                if brace != -1:
+                    end = matched(masked, brace, "{", "}")
+                    methods.append((hm.group(1), i, brace, end))
+                    i = end
+                    continue
+        i += 1
+    edits = []
+    obsolete = {"run_mod_command", "menu_closed", "entity_tick_listened"}
+    for name, start, brace, end in reversed(methods):
+        head = body[start:brace]
+        if name in obsolete:
+            edits.append((start, end, ""))
+            continue
+        new_head = head
+        if name == "menu_clicked":
+            if "->" not in new_head:
+                new_head = re.sub(r"\)\s*$", ") -> mod_api::Flow ", new_head)
+                # body ended with `}`; add a Flow::Continue before it
+                edits.append((start, brace, new_head))
+                edits.append((end - 1, end - 1, "        ::mod_api::Flow::Continue\n    "))
+                continue
+        if name in ("entity_leave_level",):
+            pm = re.search(r"(\w+)\s*:\s*&mut\s+dyn\s+ServerHost", new_head)
+            if pm:
+                pname = pm.group(1)
+                new_head = new_head[:pm.start()] + f"{pname}: HostSide" + new_head[pm.end():]
+                if pname != "_":
+                    ret_flow = "->" in new_head
+                    ret = "mod_api::Flow::Continue" if ret_flow else ""
+                    enter = f"let {pname} = match {pname} {{ HostSide::Server(host) => host, _ => return {ret} }};\n"
+                    edits.append((start, brace, new_head))
+                    edits.append((brace + 1, brace + 1, "\n        " + enter))
+                    continue
+        if name == "living_breathe":
+            new_head = new_head.replace("&dyn LoopContext", "&mut dyn ServerHost")
+        if new_head != head:
+            edits.append((start, brace, new_head))
+    for start, end, replacement in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
+        body = body[:start] + replacement + body[end:]
+    return text[:open_brace] + body + text[impl_end:]
+
+
+def rewrite_old_commands(text: str) -> str:
+    """Old `Vec<Command>` registration plus `run_mod_command` hook into per-command executors."""
+    if "RunModCommandEvent" not in text and "commands: &mut Vec<Command>" not in text:
+        return text
+    # Drop removed import names; starling_compat now supplies RunModCommandEvent.
+    text = re.sub(r"(use\s+mod_api::\{)([^}]*)(\})",
+                  lambda m: m.group(1) + re.sub(r"\s*\bRunModCommandEvent\s*,?", lambda x: "," if x.group(0).strip().endswith(",") and not x.group(0).strip().startswith(",") else "", m.group(2)) + m.group(3),
+                  text, count=1)
+    # Clean doubled commas / trailing comma before }.
+    def clean_use(m):
+        inner = re.sub(r",\s*,", ",", m.group(2))
+        inner = re.sub(r",\s*$", "", inner)
+        return m.group(1) + inner + m.group(3)
+    text = re.sub(r"(use\s+mod_api::\{)([^}]*)(\})", clean_use, text)
+    if "commands: &mut Vec<Command>" not in text:
+        return text
+    # Find local handler taking RunModCommandEvent, if present.
+    hm = re.search(r"\bfn\s+(\w+)\s*\([^)]*RunModCommandEvent", text)
+    handler = hm.group(1) if hm else None
+    text = re.sub(r"commands\s*:\s*&mut\s+Vec<Command>",
+                  "commands: &mut Vec<mod_api::CommandRegistration>", text)
+    if not handler:
+        return text
+    masked = mask_code(text)
+    pat = re.compile(r"commands\s*\.\s*push\s*\(")
+    pos = 0
+    while True:
+        m = pat.search(masked, pos)
+        if not m:
+            break
+        open_p = m.end() - 1
+        close_p = matched(masked, open_p, "(", ")")
+        inner = text[m.end():close_p - 1].strip()
+        if not inner.startswith("Command::op"):
+            pos = close_p
+            continue
+        repl = (f"commands.push({inner}.executes(|host, source, invocation| {{\n"
+                f"            let event = crate::starling_compat::old_command_event(invocation, source);\n"
+                f"            if {handler}(host, &event) {{ Ok(1) }} else {{ Ok(0) }}\n"
+                f"        }}))")
+        # Preserve trailing semicolon/formatting by replacing the call expression only.
+        text = text[:m.start()] + repl + text[close_p:]
+        masked = mask_code(text)
+        pos = m.start() + len(repl)
+    return text
+
+
 def _parse_old_static(body: str) -> dict:
     fields = {}
     # Comments blanked, strings kept: the field-name regex must stop before a string value.

@@ -482,3 +482,35 @@ impl StarlingSummon for dyn mod_api::ServerHost + '_ {
         Some(entity.id())
     }
 }
+
+
+/// Old `run_mod_command` event: the invocation fields and source old command handlers read.
+pub struct OldCommandInfo {
+    pub literals: Vec<String>,
+    pub arguments: Vec<mod_api::CommandArgument>,
+}
+
+impl OldCommandInfo {
+    pub fn argument(&self, name: &str) -> Option<&mod_api::CommandArgumentValue> {
+        self.arguments.iter().find(|arg| arg.name == name).map(|arg| &arg.value)
+    }
+}
+
+pub struct RunModCommandEvent<'a> {
+    pub command: OldCommandInfo,
+    pub source: &'a mod_api::CommandSource,
+}
+
+/// Build an old `RunModCommandEvent` from a new command executor's invocation and source.
+pub fn old_command_event<'a>(
+    invocation: &mod_api::CommandInvocation,
+    source: &'a mod_api::CommandSource,
+) -> RunModCommandEvent<'a> {
+    RunModCommandEvent {
+        command: OldCommandInfo {
+            literals: invocation.literals.clone(),
+            arguments: invocation.arguments.clone(),
+        },
+        source,
+    }
+}

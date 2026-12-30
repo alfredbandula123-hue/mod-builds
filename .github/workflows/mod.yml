@@ -65,6 +65,8 @@ jobs:
         run: bash scripts/hotfix.sh
       - name: The mod
         run: bash scripts/unseal.sh
+      - name: The mods they need
+        run: python3 scripts/deps.py fetch mods
       - name: Build
         env:
           SANDBOX_SECONDS: '1200'

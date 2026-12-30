@@ -268,7 +268,7 @@ def entry_allowed(root: str) -> str:
 
 
 def package_manifest(mod_id: str, version: str, cargo: dict, work: Path | None = None,
-                     crate_type: str = "dylib") -> str:
+                     crate_type: str = "dylib", mod_dependencies: dict | None = None) -> str:
     """The mod's Cargo manifest as a package of this workspace: its own dependencies, with the pinned SDK's API
     crate (`.sunrise/sdk/api/crates/sunrise-mod-api`) replaced by this checkout's. A crate of the mod's own (a
     `path` inside its package) joins the workspace with it, its API crate replaced the same way."""
@@ -292,6 +292,9 @@ def package_manifest(mod_id: str, version: str, cargo: dict, work: Path | None =
         else:
             fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in spec.items())
             lines.append(f"{name} = {{ {fields} }}")
+    for name, path in sorted((mod_dependencies or {}).items()):
+        if not any(line.startswith(f"{name} = ") for line in lines):
+            lines.append(f'{name} = {{ path = "{path.as_posix()}", package = "smod-{name}" }}')
     return "\n".join(lines) + "\n"
 
 
@@ -1042,8 +1045,96 @@ def game_features() -> tuple[str, ...]:
     return tuple(sorted(on))
 
 
+def version_key(text: str) -> tuple:
+    """A semver's order (pre-releases before their release)."""
+    core, _, pre = str(text).partition("-")
+    numbers = tuple(int(n) if n.isdigit() else 0 for n in core.split("+")[0].split("."))
+    return numbers, not pre, pre
+
+
+def satisfies(version: str, req: str) -> bool:
+    """Whether `version` meets a mod dependency's requirement (`^x.y.z`, `>=x.y`, exact, or any)."""
+    req = str(req or "*").strip()
+    if not req or req == "*":
+        return True
+    if req.startswith("^"):
+        base = req[1:]
+        if version_key(version) < version_key(base):
+            return False
+        if not base.partition("-")[2] and version.partition("-")[2]:
+            return False
+        b, v = version_key(base)[0], version_key(version)[0]
+        if b[0] > 0:
+            return v[0] == b[0]
+        if len(b) > 1 and b[1] > 0:
+            return v[0] == 0 and v[1] == b[1]
+        return v[:3] == b[:3]
+    if req.startswith(">="):
+        return version_key(version) >= version_key(req[2:])
+    return version_key(version) == version_key(req)
+
+
+def mod_requirements(manifest: dict) -> dict:
+    """The [dependencies] mods a package needs to compile: entries that are not optional."""
+    out = {}
+    for name, spec in (manifest.get("dependencies") or {}).items():
+        if isinstance(spec, dict):
+            if spec.get("optional"):
+                continue
+            req = spec.get("version", "*")
+        else:
+            req = spec
+        out[str(name)] = str(req)
+    return out
+
+
+def stage_dependencies(deps_dir: Path | None, folder: Path) -> dict:
+    """Each dependency package of MODS/deps/ as a Cargo path crate under `folder`: unpacked, its API
+    lifetime fixups applied as for a mod, and its own mod dependencies wired. Keyed by mod id."""
+    entries = {}
+    if not deps_dir or not deps_dir.is_dir():
+        return entries
+    for path in sorted(deps_dir.glob("*.smod")):
+        work = folder / ("dep-" + path.stem)
+        try:
+            manifest = unpack(path, work)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
+            print(f"mods: dependency {path.name} cannot be read: {error}", flush=True)
+            continue
+        mod_id, version = manifest.get("id"), manifest.get("version")
+        if not isinstance(mod_id, str) or not ID.fullmatch(mod_id) or mod_id in entries:
+            continue
+        entries[mod_id] = {"id": mod_id, "version": str(version or "0.0.0"), "work": work, "path": path,
+                           "manifest": manifest}
+    for entry in entries.values():
+        work = entry["work"]
+        cargo = tomllib.loads((work / "Cargo.toml").read_text()) if (work / "Cargo.toml").is_file() else {}
+        horizon = adopt_horizon(work)
+        if horizon:
+            horizon_layer(work)
+        else:
+            legacy_sources(work)
+        if not horizon:
+            compat(work)
+        mod_deps = {}
+        for dep_id, req in mod_requirements(entry["manifest"]).items():
+            other = entries.get(dep_id)
+            if other is None:
+                sys.exit(f"{entry['id']}: needs dependency {dep_id} {req}, which the mod store has not fetched")
+            if not satisfies(other["version"], req):
+                sys.exit(f"{entry['id']}: needs dependency {dep_id} {req}, but the store has {other['version']}")
+            mod_deps[dep_id] = other["work"]
+        if (work / "Cargo.toml").is_file():
+            (work / "Cargo.toml").write_text(package_manifest(entry["id"], entry["version"], cargo, work, "rlib",
+                                                              mod_deps))
+            own_crates(work, cargo)
+        entry["mod_deps"] = mod_deps
+    return entries
+
+
 def stage_package(path: Path, folder: Path, template: str, commit: str, release: str, abi: str,
-                  built: list, from_horizon: list, mixins: list, check: bool = False) -> None:
+                  built: list, from_horizon: list, mixins: list, check: bool = False,
+                  dependencies: dict | None = None) -> None:
     """One package into this workspace as `mods` builds it (`built` and `from_horizon` get its rows): unpacked,
     adopted from Horizon through the layer, its entry module written. A mod with [native.*] rows goes to `mixins`
     instead, which `stage_mixins` builds together. Exits on a package the build can't take."""
@@ -1069,6 +1160,16 @@ def stage_package(path: Path, folder: Path, template: str, commit: str, release:
     side = SIDES.get(manifest.get("side", "both"), "Both")
     if not horizon:
         legacy_sources(work)
+    mod_deps = {}
+    for dep_id, req in mod_requirements(manifest).items():
+        if dep_id == mod_id:
+            continue
+        other = (dependencies or {}).get(dep_id)
+        if other is None:
+            sys.exit(f"{mod_id}: needs dependency {dep_id} {req}, which the mod store has not fetched")
+        if not satisfies(other["version"], req):
+            sys.exit(f"{mod_id}: needs dependency {dep_id} {req}, but the store has {other['version']}")
+        mod_deps[dep_id] = other["work"]
     if tables:
         if not horizon:
             compat(work)
@@ -1077,9 +1178,10 @@ def stage_package(path: Path, folder: Path, template: str, commit: str, release:
         # tool has run over every mixin mod of the build (stage_mixins), in a library of its own above the mods'
         # crates and the patch crates.
         mixins.append({"id": mod_id, "version": version, "work": work, "path": path, "side": side, "cargo": cargo,
-                       "hooks": hooks_path(work / "src").replace("crate::", f"{mod_id}::", 1)})
+                       "hooks": hooks_path(work / "src").replace("crate::", f"{mod_id}::", 1),
+                       "mod_deps": mod_deps})
         return
-    (work / "Cargo.toml").write_text(package_manifest(mod_id, version, cargo, work, "dylib"))
+    (work / "Cargo.toml").write_text(package_manifest(mod_id, version, cargo, work, "dylib", mod_deps))
     own_crates(work, cargo)
     hooks = hooks_path(work / "src")
     # `<build> <mod> <version> <rustc release> <source> <dependencies> <panic strategy>`, as sunrise-mod-host's
@@ -1128,7 +1230,8 @@ def stage_mixins(mixins: list[dict], folder: Path, template: str, commit: str, r
     made = patched(set_id, mixins, folder, commit, abi)
     installs, patch_crates = made if made else (None, [])
     for m in mixins:
-        (m["work"] / "Cargo.toml").write_text(package_manifest(m["id"], m["version"], m["cargo"], m["work"], "rlib"))
+        (m["work"] / "Cargo.toml").write_text(package_manifest(m["id"], m["version"], m["cargo"], m["work"], "rlib",
+                                                                m.get("mod_deps")))
         own_crates(m["work"], m["cargo"])
     if one:
         version, digest = mixins[0]["version"], package_digest(mixins[0]["path"])
@@ -1174,7 +1277,8 @@ def stage_mixins(mixins: list[dict], folder: Path, template: str, commit: str, r
     built.append((set_id, version, f"{built_as} unwind", [(m["id"], m["path"]) for m in mixins], True))
 
 
-def mods(out: Path, packages: list[Path], profile: str, abi: str, check: bool = False) -> None:
+def mods(out: Path, packages: list[Path], profile: str, abi: str, check: bool = False,
+         deps_dir: Path | None = None) -> None:
     commit, release = game_build()
     template = TEMPLATE.read_text()
     folder = ROOT / MODS_DIR
@@ -1187,10 +1291,12 @@ def mods(out: Path, packages: list[Path], profile: str, abi: str, check: bool = 
     if os.environ.get("SUNRISE_UNSTAGED_SOURCE") and not os.environ.get("SUNRISE_ANDROID_PATCH"):
         os.environ["SUNRISE_ANDROID_PATCH"] = str(patch_tool())
     built, from_horizon, refused, mixins = [], [], {}, []
+    dependencies = stage_dependencies(deps_dir, folder)
     for path in packages:
         before = set(folder.iterdir())
         try:
-            stage_package(path, folder, template, commit, release, abi, built, from_horizon, mixins, check)
+            stage_package(path, folder, template, commit, release, abi, built, from_horizon, mixins, check,
+                          dependencies)
         except (Exception, SystemExit) as error:  # noqa: BLE001 - `--check` answers for each package
             if not check:
                 raise
@@ -1300,11 +1406,14 @@ def main() -> None:
     build.add_argument("--abi", default=build_apk.ABI)
     build.add_argument("--check", action="store_true",
                        help="`cargo check` the packages instead: OUT/check.json answers for each")
+    build.add_argument("--deps-dir", type=Path, default=None,
+                       help="the folder of dependency .smod packages (scripts/deps.py fetch)")
     args = parser.parse_args()
     if args.command == "prepare":
         prepare()
     else:
-        mods(args.out.resolve(), [p.resolve() for p in args.packages], args.profile, args.abi, args.check)
+        mods(args.out.resolve(), [p.resolve() for p in args.packages], args.profile, args.abi, args.check,
+             args.deps_dir.resolve() if args.deps_dir else None)
 
 
 if __name__ == "__main__":

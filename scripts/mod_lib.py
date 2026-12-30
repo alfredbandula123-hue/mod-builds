@@ -394,6 +394,8 @@ def build_one(row, mods, source, result, build, profile):
         mod = MIXINS if together else members[0]
         command = [sys.executable, str(source / "tools" / "android_native_sdk.py"), "mods", str(out),
                    *(str(package) for package in packages), "--profile", profile, "--abi", abi]
+        if (mods / "deps").is_dir():
+            command += ["--deps-dir", str((mods / "deps").resolve())]
         env = {**os.environ, "RUSTFLAGS": "-C prefer-dynamic", "HORIZON_GAME_BUILD_ID": build,
                "SUNRISE_GAME_BUILD_ID": build}
         if (source / "functions.json").is_file() and (source / ".unstaged").is_dir():
@@ -508,6 +510,8 @@ def check_all(jobs, mods, source, result, build, profile, abi):
         out = work / "check"
         command = [sys.executable, str(source / "tools" / "android_native_sdk.py"), "mods", str(out),
                    *(str(package) for _, package in packages.values()), "--profile", profile, "--abi", abi, "--check"]
+        if (mods / "deps").is_dir():
+            command += ["--deps-dir", str((mods / "deps").resolve())]
         env = {**os.environ, "RUSTFLAGS": "-C prefer-dynamic", "HORIZON_GAME_BUILD_ID": build,
                "SUNRISE_GAME_BUILD_ID": build}
         record = None

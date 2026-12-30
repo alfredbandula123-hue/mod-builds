@@ -998,12 +998,72 @@ def rewrite_attachment_codecs(text: str) -> str:
         out.append(block + body + "}")
         pos = i + 1
     text = "".join(out)
-    # `.sync(codec)` where `codec` is an AttachmentCodec value or const: wrap its codecs as a sync codec.
-    for name in set(re.findall(r"\b(?:let|const)\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*AttachmentCodec\b", text)):
-        arm = (f"{sync_name} {{ encode: |__v, __cx, _| ({name}.encode)(__v, __cx), "
+    sync_mod = ("sunrise_mod_runtime::attachments"
+                if sync_name.startswith("sunrise_mod_runtime") else "mod_api")
+    sync_ty = f"{sync_mod}::AttachmentSyncCodec"
+    extra = []
+
+    def closure_expr(body: str, field: str):
+        m = re.search(rf"\b{field}\s*:\s*\|([^|]*)\|", body)
+        if not m:
+            return None, None
+        names = []
+        for part in m.group(1).split(","):
+            part = part.strip()
+            if part:
+                names.append(part.split(":")[0].strip())
+        start = m.end()
+        depth, i = 0, start
+        while i < len(body):
+            ch = body[i]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                break
+            i += 1
+        return names, body[start:i].strip()
+
+    # A local `let codec = AttachmentCodec { .. }` cannot be captured by a fn-pointer field: give the
+    # sync codec its own top-level functions with the same closure expressions.
+    locals_ = list(re.finditer(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*AttachmentCodec\s*\{", text))
+    for idx, lm in enumerate(locals_):
+        name = lm.group(1)
+        brace = lm.end() - 1
+        depth, i = 0, brace
+        while i < len(text):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        body = text[brace + 1:i]
+        enc_names, enc_expr = closure_expr(body, "encode")
+        dec_names, dec_expr = closure_expr(body, "decode")
+        if not enc_expr or not dec_expr:
+            continue
+        ev = enc_names[0] if enc_names else "__v"
+        dv = dec_names[0] if dec_names else "__c"
+        enc_fn = f"__starling_sync_encode_{idx}"
+        dec_fn = f"__starling_sync_decode_{idx}"
+        extra.append(
+            f"\n#[allow(dead_code)]\nfn {enc_fn}({ev}: &{sync_mod}::Compound, __ctx: &{sync_mod}::CodecContext, "
+            f"_initial: bool) -> Result<Option<{sync_mod}::Compound>, {sync_mod}::AttachmentError> {{ {enc_expr} }}\n"
+            f"#[allow(dead_code)]\nfn {dec_fn}({dv}: &{sync_mod}::Compound, __ctx: &{sync_mod}::CodecContext) "
+            f"-> Result<{sync_mod}::Compound, {sync_mod}::AttachmentError> {{ {dec_expr} }}\n")
+        arm = f"{sync_ty} {{ encode: {enc_fn}, decode: {dec_fn} }}"
+        text = re.sub(rf"\.sync\s*\(\s*{re.escape(name)}\s*\)", f".sync({arm})", text)
+
+    # `.sync(codec)` where a `const`/`static` holds the AttachmentCodec: a wrapper closure over an
+    # item captures nothing, so it coerces to the fn pointer the sync codec wants.
+    for name in set(re.findall(r"\b(?:const|static)\s+(?:mut\s+)?(\w+)\s*:[^=;]+=\s*AttachmentCodec\b", text)):
+        arm = (f"{sync_ty} {{ encode: |__v, __cx, _| ({name}.encode)(__v, __cx), "
                f"decode: |__c, __cx| ({name}.decode)(__c, __cx) }}")
         text = re.sub(rf"\.sync\s*\(\s*{re.escape(name)}\s*\)", f".sync({arm})", text)
-    return text
+    return text + "".join(extra)
 
 
 def legacy_sources(work: Path) -> None:

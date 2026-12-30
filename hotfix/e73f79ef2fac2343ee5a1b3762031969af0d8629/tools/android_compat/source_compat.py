@@ -1,0 +1,399 @@
+"""Code-shape based rewrites that bring older Sunrise native mod source to the current API.
+
+Every scan here ignores comments and string literals where a brace, comma or bracket inside
+them would change the count. Patterns that must read a literal (an id compared to a string)
+mask comments only. No rule names a mod.
+"""
+import re
+
+CODE_LITERAL = re.compile(
+    r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\\n])'", re.S)
+COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+
+
+def mask_code(text: str) -> str:
+    """Same-length copy with comments and literals blanked, newlines kept."""
+    chars = list(text)
+    for m in CODE_LITERAL.finditer(text):
+        for i in range(m.start(), m.end()):
+            if chars[i] != "\n":
+                chars[i] = " "
+    return "".join(chars)
+
+
+def mask_comments(text: str) -> str:
+    """Same-length copy with comments blanked, literals kept (for id vs string patterns)."""
+    chars = list(text)
+    for m in COMMENTS.finditer(text):
+        for i in range(m.start(), m.end()):
+            if chars[i] != "\n":
+                chars[i] = " "
+    return "".join(chars)
+
+
+def matched(text: str, start: int, opening: str, closing: str) -> int:
+    """Index just past the bracket that closes `text[start]` (depth counted on masked text)."""
+    depth, i = 0, start
+    while i < len(text):
+        c = text[i]
+        if c == opening:
+            depth += 1
+        elif c == closing:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def replace_masked(text: str, pattern: re.Pattern, repl, mask=mask_code) -> str:
+    """Regex replace only at matches found on the masked text; `repl(match, original)` returns text."""
+    masked = mask(text)
+    out, pos = [], 0
+    for m in pattern.finditer(masked):
+        out.append(text[pos:m.start()])
+        out.append(repl(m, text[m.start():m.end()]))
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def split_params(params: str) -> list[str]:
+    parts, depth, cur = [], 0, []
+    for ch in params:
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if "".join(cur).strip():
+        parts.append("".join(cur).strip())
+    return parts
+
+
+def top_level_field(body: str, start: int) -> int:
+    """End index of an expression started at `start`, at a top-level comma or the body end."""
+    masked = mask_code(body)
+    depth, i = 0, start
+    while i < len(masked):
+        ch = masked[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return i
+        i += 1
+    return len(masked)
+
+
+def closure_field(body_orig: str, field: str):
+    """(parameter names, expression) of `field: |params| expr` inside a codec literal."""
+    body_mask = mask_code(body_orig)
+    m = re.search(rf"\b{field}\s*:\s*\|([^|]*)\|", body_mask)
+    if not m:
+        return None, None
+    params = [p.split(":")[0].strip() for p in split_params(body_orig[m.start(1):m.end(1)]) if p.strip()]
+    start = m.end()
+    end = top_level_field(body_orig, start)
+    return params, body_orig[start:end].strip()
+
+
+def wrap_ok_field(orig: str, field: str, kind: str) -> str:
+    """One closure field of a codec literal: add `&CodecContext`, and `Some(..)` round encode."""
+    masked = mask_code(orig)
+    m = re.search(rf"(\b{field}\s*:\s*)\|([^|]*)\|", masked)
+    if not m:
+        return orig
+    params = [p.split(":")[0].strip() for p in split_params(orig[m.start(2):m.end(2)]) if p.strip()]
+    if not params:
+        params = ["_v" if field == "encode" else "_c"]
+    have_ctx = params[-1] in ("_ctx", "ctx", "cx")
+    edits = []
+    if field == "encode":
+        if not have_ctx:
+            if len(params) >= 2:
+                new_params = f"{params[0]}, _ctx, {', '.join(params[1:])}"
+            elif kind == "sync":
+                new_params = f"{params[0]}, _ctx, _initial"
+            else:
+                new_params = f"{params[0]}, _ctx"
+            edits.append((m.start(2), m.end(2), new_params))
+            head_end = m.end() + (len(new_params) - (m.end(2) - m.start(2)))
+            base = m.start()
+            # Wrap Ok(..) at the start of the closure expression, where it is a return value.
+            om = re.search(r"Ok\s*\(", masked[m.end():])
+            if om:
+                op = m.end() + om.end()
+                close = matched(orig, op - 1, "(", ")")
+                if close <= len(orig):
+                    inner = orig[op:close - 1]
+                    if not re.match(r"\s*Some\s*\(", inner):
+                        edits.append((op, op, "Some("))
+                        edits.append((close - 1, close - 1, ")"))
+    elif field == "decode":
+        if not have_ctx:
+            edits.append((m.start(2), m.end(2), f"{params[0]}, _ctx"))
+    for start, end, text in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
+        orig = orig[:start] + text + orig[end:]
+    return orig
+
+
+def fix_codec_literal(prefix: str, body: str, kind: str) -> str:
+    body = wrap_ok_field(body, "encode", kind)
+    body = wrap_ok_field(body, "decode", kind)
+    return prefix + body
+
+
+def rewrite_attachment_codecs(text: str) -> str:
+    """Old attachment codec literals: closures take an extra context and encode returns Option."""
+    sync_name = ("sunrise_mod_runtime::attachments::AttachmentSyncCodec"
+                 if "sunrise_mod_runtime::attachments" in text and "mod_api::" not in text
+                 else "mod_api::AttachmentSyncCodec")
+    sync_mod = ("sunrise_mod_runtime::attachments"
+                if sync_name.startswith("sunrise_mod_runtime") else "mod_api")
+    sync_ty = f"{sync_mod}::AttachmentSyncCodec"
+
+    # `.sync(AttachmentCodec { .. })` was a sync codec literal in the old API.
+    text = replace_masked(
+        text,
+        re.compile(r"\.sync\s*\(\s*AttachmentCodec\s*\{"),
+        lambda m, o: f".sync({sync_name} {{")
+
+    masked = mask_code(text)
+    out, pos = [], 0
+    pattern = re.compile(r"\bAttachment(?:Sync)?Codec\s*\{")
+    while True:
+        m = pattern.search(masked, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:m.start()])
+        brace = m.end() - 1
+        close = matched(masked, brace, "{", "}")
+        if close > len(text) or not text[brace:close].endswith("}"):
+            out.append(text[m.start():])
+            break
+        kind = "sync" if "SyncCodec" in m.group(0) else "disk"
+        body = text[brace + 1:close - 1]
+        # Only the two named fields are old-shape closures; leave other bodies alone.
+        if re.search(r"\b(encode|decode)\s*:\s*\|", mask_code(body)):
+            body = fix_codec_literal("", body, kind)
+        out.append(text[m.start():m.end()] + body + "}")
+        pos = close
+    text = "".join(out)
+    extra = []
+
+    # A local `let codec = AttachmentCodec { .. }` cannot be captured by a fn-pointer field: give
+    # the sync codec its own top-level functions with the same expressions.
+    masked = mask_code(text)
+    for idx, lm in enumerate(re.finditer(
+            r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*AttachmentCodec\s*\{", masked)):
+        name = lm.group(1)
+        brace = lm.end() - 1
+        close = matched(masked, brace, "{", "}")
+        body = text[brace + 1:close - 1]
+        enc_names, enc_expr = closure_field(body, "encode")
+        dec_names, dec_expr = closure_field(body, "decode")
+        if not enc_expr or not dec_expr:
+            continue
+        ev = enc_names[0] if enc_names else "__v"
+        dv = dec_names[0] if dec_names else "__c"
+        enc_fn = f"__starling_sync_encode_{idx}"
+        dec_fn = f"__starling_sync_decode_{idx}"
+        extra.append(
+            f"\n#[allow(dead_code)]\nfn {enc_fn}({ev}: &{sync_mod}::Compound, __ctx: &{sync_mod}::CodecContext, "
+            f"_initial: bool) -> Result<Option<{sync_mod}::Compound>, {sync_mod}::AttachmentError> {{ {enc_expr} }}\n"
+            f"#[allow(dead_code)]\nfn {dec_fn}({dv}: &{sync_mod}::Compound, __ctx: &{sync_mod}::CodecContext) "
+            f"-> Result<{sync_mod}::Compound, {sync_mod}::AttachmentError> {{ {dec_expr} }}\n")
+        arm = f"{sync_ty} {{ encode: {enc_fn}, decode: {dec_fn} }}"
+        text = replace_masked(text, re.compile(rf"\.sync\s*\(\s*{re.escape(name)}\s*\)"),
+                              lambda m, o, arm=arm: f".sync({arm})")
+
+    # A const/static codec is an item, so a closure over it captures nothing and coerces.
+    masked = mask_code(text)
+    for name in sorted(set(re.findall(
+            r"\b(?:const|static)\s+(?:mut\s+)?(\w+)\s*:[^=;]+=\s*AttachmentCodec\b", masked))):
+        arm = (f"{sync_ty} {{ encode: |__v, __cx, _| ({name}.encode)(__v, __cx), "
+               f"decode: |__c, __cx| ({name}.decode)(__c, __cx) }}")
+        text = replace_masked(text, re.compile(rf"\.sync\s*\(\s*{re.escape(name)}\s*\)"),
+                              lambda m, o, arm=arm: f".sync({arm})")
+    return text + "".join(extra)
+
+
+ID_ARG = r"(?:&{0,2}\*?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)"
+
+
+def rewrite_sunrise_ids(text: str) -> str:
+    """Old `.id(host)` returned a plain string; now it is an `Option` (`RegistryName` or `&str`)."""
+    comments_masked = mask_comments(text)
+    out, pos = [], 0
+    patterns = [
+        (re.compile(rf"(\.id\(\s*{ID_ARG}\s*\))\s*\.unwrap_or_default\(\)"),
+         lambda m, o: f"{m.group(1)}.as_deref().unwrap_or(\"\")"),
+        (re.compile(rf"(\.id\(\s*{ID_ARG}\s*\))\s*\.as_str\(\)"),
+         lambda m, o: f"{m.group(1)}.as_deref().unwrap_or(\"\")"),
+        (re.compile(rf"(\.id\(\s*{ID_ARG}\s*\))\s*(==|!=)\s*(\"(?:\\.|[^\"\\])*\")"),
+         lambda m, o: f"{m.group(1)}.as_deref() {m.group(2)} Some({m.group(3)})"),
+        (re.compile(r"map_or\(\s*String::new\(\)\s*,\s*\|(\w+)\|\s*(\w+\.id\([^)]*\))\s*\)"),
+         lambda m, o: f"map_or(String::new(), |{m.group(1)}| {m.group(2)}.map(|__id| __id.to_string()).unwrap_or_default())"),
+    ]
+    for pat, fn in patterns:
+        def repl(m, _orig, fn=fn):
+            return fn(m, text[m.start():m.end()])
+        masked_now = mask_comments(text)
+        # Apply only spans whose masked text still matches (patterns with quotes survive comment masking).
+        matches = [m for m in pat.finditer(masked_now)]
+        if not matches:
+            continue
+        pieces, at = [], 0
+        for m in matches:
+            pieces.append(text[at:m.start()])
+            pieces.append(repl(m, text[m.start():m.end()]))
+            at = m.end()
+        pieces.append(text[at:])
+        text = "".join(pieces)
+    return text
+
+
+def _parse_old_static(body: str) -> dict:
+    fields = {}
+    masked = mask_code(body)
+    for name in ("namespace", "name", "default", "codec", "copy_on_death", "sync"):
+        m = re.search(rf"\b{name}\s*:\s*", masked)
+        if not m:
+            continue
+        start = m.end()
+        end = top_level_field(body, start)
+        fields[name] = body[start:end].strip()
+    return fields
+
+
+def _fn_arity(text: str, path: str) -> int | None:
+    name = path.split("::")[-1].strip()
+    if not re.fullmatch(r"\w+", name):
+        return None
+    m = re.search(rf"\bfn\s+{re.escape(name)}\s*\(([^)]*)\)", text)
+    if not m:
+        return None
+    params = [p for p in split_params(m.group(1)) if p.strip()]
+    return len(params)
+
+
+def rewrite_old_attachments_file(text: str) -> str:
+    """Old static `AttachmentType` declarations and their string registration, to this API's
+    descriptor + key model through the small `OldAttachment` shim in starling_compat."""
+    # Imports of names this API does not export from mod_api.
+    text = re.sub(r"(use\s+mod_api::\{[^}]*?)\bAttachmentType\s*,\s*", r"\1", text, flags=re.S)
+    text = re.sub(r"(use\s+mod_api::\{[^}]*?),\s*AttachmentType\b", r"\1", text, flags=re.S)
+    text = re.sub(r"^\s*use\s+(?:mod_api::)?AttachmentType\s*;\s*\n", "", text, flags=re.M)
+    text = re.sub(r"(use\s+mod_api::\{[^}]*?)\bPayloadCodec\s*,\s*", r"\1", text, flags=re.S)
+    text = re.sub(r"(use\s+mod_api::\{[^}]*?),\s*PayloadCodec\b", r"\1", text, flags=re.S)
+    text = re.sub(r"^\s*use\s+mod_api::PayloadCodec\s*;\s*\n", "", text, flags=re.M)
+    text = re.sub(r"#\[derive\(\s*PayloadCodec\s*\)\]", "#[derive(mod_api::Wire)]", text)
+    text = text.replace("BlockEntityTicksEvent", "BlockEntityTickEvent")
+
+    extra = []
+    regs = {}
+    static_pat = re.compile(
+        r"(?:#\[[^\]]*\]\s*)*static\s+(\w+)\s*:\s*(?:mod_api::)?AttachmentType\s*<\s*([^;=]+?)\s*>\s*=\s*"
+        r"(?:mod_api::)?AttachmentType\s*\{")
+    masked = mask_code(text)
+    out, pos, idx = [], 0, 0
+    for m in static_pat.finditer(masked):
+        out.append(text[pos:m.start()])
+        brace = m.end() - 1
+        close = matched(masked, brace, "{", "}")
+        body = text[brace + 1:close - 1]
+        name, ty = m.group(1), m.group(2).strip()
+        fields = _parse_old_static(body)
+        ns, nm = fields.get("namespace", '""').strip('"'), fields.get("name", '""').strip('"')
+        att_id = f"{ns}:{nm}"
+        default = fields.get("default", "Default::default")
+        copy_on_death = fields.get("copy_on_death", "false").strip() == "true"
+        sync = fields.get("sync", "false").strip() == "true"
+        codec_field = fields.get("codec", "None").strip()
+        codec_expr = "None"
+        if codec_field.startswith("Some") and "AttachmentCodec" in codec_field:
+            brace_c = codec_field.index("{")
+            close_c = matched(mask_code(codec_field), brace_c, "{", "}")
+            cb = codec_field[brace_c + 1:close_c - 1]
+            cm = mask_code(cb)
+
+            def codec_piece(which: str):
+                fm = re.search(rf"\b{which}\s*(?::\s*)?", cm)
+                if not fm:
+                    return None, None
+                if cb[fm.start():fm.end()].strip().endswith(":"):
+                    start = fm.end()
+                    end = top_level_field(cb, start)
+                    expr = cb[start:end].strip()
+                else:
+                    expr = which
+                return expr, fm
+
+            enc_expr, _ = codec_piece("encode")
+            dec_expr, _ = codec_piece("decode")
+            efn = f"__starling_old_encode_{idx}"
+            dfn = f"__starling_old_decode_{idx}"
+            sfn = f"__starling_old_sync_encode_{idx}"
+            if enc_expr is not None and dec_expr is not None:
+                closure = re.match(r"^\s*\|([^|]*)\|", enc_expr)
+                if closure or enc_expr == "encode" or re.fullmatch(r"[\w:]+", enc_expr):
+                    if closure:
+                        extra.append(
+                            f"\n#[allow(dead_code)]\nfn {efn}(__v: &{ty}, __ctx: &mod_api::CodecContext) "
+                            f"-> Result<Option<mod_api::Compound>, mod_api::AttachmentError> {{ "
+                            f"let __r: Result<mod_api::Compound, mod_api::AttachmentError> = ({enc_expr})(__v); __r.map(Some) }}\n")
+                    else:
+                        arity = _fn_arity(text, enc_expr)
+                        if arity == 2:
+                            extra.append(f"\n#[allow(dead_code)]\nconst {efn}: fn(&{ty}, &mod_api::CodecContext) -> Result<Option<mod_api::Compound>, mod_api::AttachmentError> = {enc_expr};\n")
+                        else:
+                            extra.append(
+                                f"\n#[allow(dead_code)]\nfn {efn}(__v: &{ty}, __ctx: &mod_api::CodecContext) "
+                                f"-> Result<Option<mod_api::Compound>, mod_api::AttachmentError> {{ ({enc_expr})(__v).map(Some) }}\n")
+                    closure_d = re.match(r"^\s*\|([^|]*)\|", dec_expr)
+                    if closure_d:
+                        extra.append(
+                            f"\n#[allow(dead_code)]\nfn {dfn}(__c: &mod_api::Compound, __ctx: &mod_api::CodecContext) "
+                            f"-> Result<{ty}, mod_api::AttachmentError> {{ ({dec_expr})(__c) }}\n")
+                    else:
+                        arity = _fn_arity(text, dec_expr)
+                        if arity == 2:
+                            extra.append(f"\n#[allow(dead_code)]\nconst {dfn}: fn(&mod_api::Compound, &mod_api::CodecContext) -> Result<{ty}, mod_api::AttachmentError> = {dec_expr};\n")
+                        else:
+                            extra.append(
+                                f"\n#[allow(dead_code)]\nfn {dfn}(__c: &mod_api::Compound, __ctx: &mod_api::CodecContext) "
+                                f"-> Result<{ty}, mod_api::AttachmentError> {{ ({dec_expr})(__c) }}\n")
+                    codec_expr = (f"Some(mod_api::AttachmentCodec {{ encode: {efn}, decode: {dfn} }})")
+                    if sync:
+                        extra.append(
+                            f"\n#[allow(dead_code)]\nfn {sfn}(__v: &{ty}, __ctx: &mod_api::CodecContext, _initial: bool) "
+                            f"-> Result<Option<mod_api::Compound>, mod_api::AttachmentError> {{ ({efn})(__v, __ctx) }}\n")
+        replacement = (f"static {name}: crate::starling_compat::OldAttachment<{ty}> = "
+                       f"crate::starling_compat::OldAttachment {{ id: \"{att_id}\", default: {default}, "
+                       f"copy_on_death: {str(copy_on_death).lower()}, sync: {str(sync).lower()} }};")
+        out.append(replacement)
+        pos = close
+        regs[att_id] = (name, codec_expr)
+        idx += 1
+    out.append(text[pos:])
+    text = "".join(out)
+
+    for att_id, (name, codec_expr) in regs.items():
+        pat = re.compile(rf"(\b\w+)\s*\.\s*register_attachment_type\s*\(\s*\"{re.escape(att_id)}\"\s*(?:,[^)]*)?\)")
+        text = replace_masked(
+            text, pat,
+            lambda m, o, name=name, codec_expr=codec_expr:
+            f"crate::starling_compat::register_old_attachment(&mut *{m.group(1)}, &{name}, {codec_expr})",
+            mask=mask_comments)
+
+    # Old joined-entity event had `entity: u32`; it is `subject: EntityRef` now.
+    if "EntityJoinLevelEvent" in text:
+        text = re.sub(r"\bevent\.entity\b", "event.subject.id()", text)
+    return text + "".join(extra)

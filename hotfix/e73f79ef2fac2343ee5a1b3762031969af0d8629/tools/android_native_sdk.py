@@ -48,6 +48,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "packaging" / "android"))
 import prebuilt_game  # noqa: E402  (api_closure: the crates an API-only mod's build reads)
 import build_apk  # noqa: E402  (build_library: the APK's own Cargo build)
+from android_compat import source_compat  # noqa: E402  (code-shape source rewrites)
 
 # Beside the game's crates, in the workspace (`members` gets this folder's glob): the mods as packages.
 MODS_DIR = "native-mods-build"
@@ -598,27 +599,14 @@ def without_clashes(compat_text: str, own: set[tuple[str, str]]) -> str:
     return "".join(kept)
 
 
-def compat(work: Path) -> None:
-    """A mod made for Horizon (its rows or source name `horizon_`... before `retarget`, or it calls Horizon's
-    names): `starling_compat` in its crate, and every file of it `use`s its traits, so the old calls resolve."""
+def inject_compat(work: Path) -> None:
+    """Put `starling_compat` in a mod's crate and `use` it in every file of the mod's own crate."""
     src = work / "src"
     lib = src / "lib.rs"
     if not lib.is_file() or (src / "starling_compat.rs").exists():
         return
-    # A row's helper (one function, which the tool inlines into the game's copy) and a support module (a module
-    # of the patch crate, where `crate` is the game's) are not the mod's crate: they take nothing, since they call
-    # the game, not the mod API. Any source file a row names (a helper, a module, a bridge), and the files of a
-    # crate of the mod's own (a folder of `src` with its Cargo.toml), whose `crate` isn't the mod's.
     manifest = (work / "sunrise-mod.toml").read_text(encoding="utf-8")
     elsewhere = {(work / m).resolve() for m in re.findall(r'"(src/[^"]+\.rs)"', manifest)}
-    kept = {path: path.read_bytes() for path in elsewhere if path.is_file()}
-    # The port rules Starling's Horizon ports were made with (tools/android_compat/autoport.py: block entity ticks,
-    # mod commands, menu buttons and screens over Sunrise's shapes), then the names below.
-    done = subprocess.run([sys.executable, str(COMPAT.with_name("autoport.py")), str(work)],
-                          capture_output=True, text=True)
-    print(f"mods: {work.name}: {(done.stdout + done.stderr).strip().splitlines()[-1:] or ''}")
-    for path, data in kept.items():
-        path.write_bytes(data)
     own = own_trait_methods(path for path in src.rglob("*.rs") if path.resolve() not in elsewhere)
     (src / "starling_compat.rs").write_text(without_clashes(COMPAT.read_text(encoding="utf-8"), own),
                                             encoding="utf-8")
@@ -630,12 +618,45 @@ def compat(work: Path) -> None:
     for path in src.rglob("*.rs"):
         if path.name == "starling_compat.rs" or path.resolve() in elsewhere or own_crate_file(path):
             continue
-        text = api_rules(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
         head = INNER.match(text).end()
         line = "#[allow(unused_imports)]\nuse crate::starling_compat::*;\n"
         if path == lib:
             line = "mod starling_compat;\n" + line
         path.write_bytes((text[:head] + line + text[head:]).encode("utf-8"))
+
+
+def compat(work: Path) -> None:
+    """A mod made for Horizon (its source names `horizon_`, or its rows before `retarget`): the
+    Horizon port rules (`autoport.py`), then `starling_compat` and its traits in scope."""
+    src = work / "src"
+    lib = src / "lib.rs"
+    if not lib.is_file() or (src / "starling_compat.rs").exists():
+        return
+    manifest = (work / "sunrise-mod.toml").read_text(encoding="utf-8")
+    elsewhere = {(work / m).resolve() for m in re.findall(r'"(src/[^"]+\.rs)"', manifest)}
+    kept = {path: path.read_bytes() for path in elsewhere if path.is_file()}
+    done = subprocess.run([sys.executable, str(COMPAT.with_name("autoport.py")), str(work)],
+                          capture_output=True, text=True)
+    print(f"mods: {work.name}: {(done.stdout + done.stderr).strip().splitlines()[-1:] or ''}")
+    for path, data in kept.items():
+        path.write_bytes(data)
+    inject_compat(work)
+
+
+def has_old_sunrise_source(work: Path) -> bool:
+    """Any old Sunrise API shape that needs `starling_compat` in scope (not Horizon rules)."""
+    for path in (work / "src").rglob("*.rs"):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if (re.search(r"\.(entities_in|all_entities|online_players)\s*\(", text)
+                or re.search(r"\.id\([^)]*\)\.(?:as_str|unwrap_or_default)\(", text)
+                or re.search(r"\bAttachmentType\s*\{", text)
+                or "PayloadCodec" in text
+                or "StarlingBlockTags" in text):
+            return True
+    return False
+
+
 GENERICS = re.compile(r"<[^<>]*>")
 
 
@@ -821,8 +842,7 @@ def retarget(mod_id: str, work: Path) -> list[str]:
         rewritten = rewritten.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")
         rewritten = rewritten.replace("crate::game::Game", "crate::game::ClientGame")
         rewritten = rewrite_attachment_codecs(rewritten)
-        rewritten = re.sub(r"\b([\w.]+\.id\((?:host|&\*host|&host|server|&\*server|client)\))\s*(==|!=)\s*(\"(?:[^\"\\]|\\.)*\")",
-                           r"\1.as_deref() \2 Some(\3)", rewritten)
+        rewritten = source_compat.rewrite_sunrise_ids(rewritten)
         rewritten = rewritten.replace("use super::Game;", "use super::ClientGame;")
         # ButtonState.label was renamed to ButtonState.message; old mods assign `state.label = ...`.
         if "Button::new" in rewritten:
@@ -912,158 +932,9 @@ GAME_FIELD_MOVES = (
 )
 
 
-def _wrap_ok_some(block: str, field: str, new_params: str) -> str:
-    """Turn a closure field `encode: |v| Ok(x)` into `encode: |v, _ctx| Ok(Some(x))` (and like decode
-    fields: only the parameter list changes). Works on one `AttachmentCodec`/`AttachmentSyncCodec` literal."""
-    pattern = re.compile(rf"(\b{field}\s*:\s*)\|([^|]*)\|")
-    m = pattern.search(block)
-    if not m:
-        return block
-    old_params = [p.strip() for p in m.group(2).split(",") if p.strip()]
-    if field == "encode":
-        if old_params and old_params[-1] in ("_ctx", "ctx", "cx"):
-            return block
-        if "initial" in old_params or len(old_params) >= 2:
-            params = f"{old_params[0]}, _ctx, {', '.join(old_params[1:])}"
-        elif new_params == "sync":
-            params = f"{old_params[0] if old_params else '_v'}, _ctx, _initial"
-        else:
-            params = f"{old_params[0] if old_params else '_v'}, _ctx"
-    else:
-        if old_params and old_params[-1] in ("_ctx", "ctx", "cx"):
-            return block
-        params = f"{old_params[0] if old_params else '_c'}, _ctx"
-    start = m.start()
-    block = block[:start] + m.group(1) + "|" + params + "|" + block[m.end():]
-    if field == "encode":
-        # Wrap the Ok(..) expression's value in Some(..), matching its parentheses.
-        pos = m.start() + len(m.group(1)) + len(params) + 3
-        om = re.search(r"Ok\s*\(", block[pos:])
-        if om:
-            op = pos + om.end() - 1
-            depth, i = 0, op
-            while i < len(block):
-                if block[i] == "(":
-                    depth += 1
-                elif block[i] == ")":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                i += 1
-            if i < len(block):
-                inner = block[op + 1:i]
-                if not re.match(r"\s*Some\s*\(", inner):
-                    block = block[:op + 1] + "Some(" + inner + ")" + block[i:]
-    return block
-
-
 def rewrite_attachment_codecs(text: str) -> str:
-    """Older Sunrise mods write attachment codec closures with the old arity: `encode: |v| Ok(x)` and
-    `.sync(AttachmentCodec { .. })`. Bring them to this API's `AttachmentCodec`/`AttachmentSyncCodec`
-    shapes: a `&CodecContext` argument, `Ok(Some(x))` from encode, and a sync codec of its own."""
-    # The sync codec name may not be imported where the old mod only imported `AttachmentCodec`:
-    # name it by the module that gives its disk codec.
-    sync_name = ("sunrise_mod_runtime::attachments::AttachmentSyncCodec"
-                 if "sunrise_mod_runtime::attachments" in text and "mod_api::" not in text
-                 else "mod_api::AttachmentSyncCodec")
-    # `.sync(AttachmentCodec { .. })` is a sync codec literal in the old API.
-    text = re.sub(r"\.sync\s*\(\s*AttachmentCodec\s*\{", f".sync({sync_name} {{", text)
-    out, pos = [], 0
-    pattern = re.compile(r"\bAttachment(?:Sync)?Codec\s*\{")
-    while True:
-        m = pattern.search(text, pos)
-        if not m:
-            out.append(text[pos:])
-            break
-        out.append(text[pos:m.start()])
-        brace = m.end() - 1
-        depth, i = 0, brace
-        while i < len(text):
-            if text[i] == "{":
-                depth += 1
-            elif text[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            i += 1
-        if i >= len(text):
-            out.append(text[m.start():])
-            break
-        kind = "sync" if "SyncCodec" in m.group(0) else "disk"
-        block = text[m.start():m.end()]
-        body = text[brace + 1:i]
-        before = body
-        body = _wrap_ok_some(body, "encode", kind)
-        body = _wrap_ok_some(body, "decode", kind)
-        out.append(block + body + "}")
-        pos = i + 1
-    text = "".join(out)
-    sync_mod = ("sunrise_mod_runtime::attachments"
-                if sync_name.startswith("sunrise_mod_runtime") else "mod_api")
-    sync_ty = f"{sync_mod}::AttachmentSyncCodec"
-    extra = []
-
-    def closure_expr(body: str, field: str):
-        m = re.search(rf"\b{field}\s*:\s*\|([^|]*)\|", body)
-        if not m:
-            return None, None
-        names = []
-        for part in m.group(1).split(","):
-            part = part.strip()
-            if part:
-                names.append(part.split(":")[0].strip())
-        start = m.end()
-        depth, i = 0, start
-        while i < len(body):
-            ch = body[i]
-            if ch in "([{":
-                depth += 1
-            elif ch in ")]}":
-                depth -= 1
-            elif ch == "," and depth == 0:
-                break
-            i += 1
-        return names, body[start:i].strip()
-
-    # A local `let codec = AttachmentCodec { .. }` cannot be captured by a fn-pointer field: give the
-    # sync codec its own top-level functions with the same closure expressions.
-    locals_ = list(re.finditer(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*AttachmentCodec\s*\{", text))
-    for idx, lm in enumerate(locals_):
-        name = lm.group(1)
-        brace = lm.end() - 1
-        depth, i = 0, brace
-        while i < len(text):
-            if text[i] == "{":
-                depth += 1
-            elif text[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            i += 1
-        body = text[brace + 1:i]
-        enc_names, enc_expr = closure_expr(body, "encode")
-        dec_names, dec_expr = closure_expr(body, "decode")
-        if not enc_expr or not dec_expr:
-            continue
-        ev = enc_names[0] if enc_names else "__v"
-        dv = dec_names[0] if dec_names else "__c"
-        enc_fn = f"__starling_sync_encode_{idx}"
-        dec_fn = f"__starling_sync_decode_{idx}"
-        extra.append(
-            f"\n#[allow(dead_code)]\nfn {enc_fn}({ev}: &{sync_mod}::Compound, __ctx: &{sync_mod}::CodecContext, "
-            f"_initial: bool) -> Result<Option<{sync_mod}::Compound>, {sync_mod}::AttachmentError> {{ {enc_expr} }}\n"
-            f"#[allow(dead_code)]\nfn {dec_fn}({dv}: &{sync_mod}::Compound, __ctx: &{sync_mod}::CodecContext) "
-            f"-> Result<{sync_mod}::Compound, {sync_mod}::AttachmentError> {{ {dec_expr} }}\n")
-        arm = f"{sync_ty} {{ encode: {enc_fn}, decode: {dec_fn} }}"
-        text = re.sub(rf"\.sync\s*\(\s*{re.escape(name)}\s*\)", f".sync({arm})", text)
-
-    # `.sync(codec)` where a `const`/`static` holds the AttachmentCodec: a wrapper closure over an
-    # item captures nothing, so it coerces to the fn pointer the sync codec wants.
-    for name in set(re.findall(r"\b(?:const|static)\s+(?:mut\s+)?(\w+)\s*:[^=;]+=\s*AttachmentCodec\b", text)):
-        arm = (f"{sync_ty} {{ encode: |__v, __cx, _| ({name}.encode)(__v, __cx), "
-               f"decode: |__c, __cx| ({name}.decode)(__c, __cx) }}")
-        text = re.sub(rf"\.sync\s*\(\s*{re.escape(name)}\s*\)", f".sync({arm})", text)
-    return text + "".join(extra)
+    """Old attachment codec literals and local sync adapters over this API's shapes."""
+    return source_compat.rewrite_attachment_codecs(text)
 
 
 def legacy_sources(work: Path) -> None:
@@ -1096,8 +967,8 @@ def legacy_sources(work: Path) -> None:
         rewritten = rewritten.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")
         rewritten = rewritten.replace("crate::game::Game", "crate::game::ClientGame")
         rewritten = rewrite_attachment_codecs(rewritten)
-        rewritten = re.sub(r"\b([\w.]+\.id\((?:host|&\*host|&host|server|&\*server|client)\))\s*(==|!=)\s*(\"(?:[^\"\\]|\\.)*\")",
-                           r"\1.as_deref() \2 Some(\3)", rewritten)
+        rewritten = source_compat.rewrite_sunrise_ids(rewritten)
+        rewritten = source_compat.rewrite_old_attachments_file(rewritten)
         rewritten = rewritten.replace("Game::options_path()",
                                       "sunrise_gameplay_common::game::options_path()")
         if "use super::Game;" in rewritten:
@@ -1278,9 +1149,9 @@ def stage_dependencies(deps_dir: Path | None, folder: Path) -> dict:
         if horizon:
             horizon_layer(work)
         else:
+            if has_old_sunrise_source(work):
+                inject_compat(work)
             legacy_sources(work)
-        if not horizon:
-            compat(work)
         mod_deps = {}
         for dep_id, req in mod_requirements(entry["manifest"]).items():
             other = entries.get(dep_id)
@@ -1324,13 +1195,9 @@ def stage_package(path: Path, folder: Path, template: str, commit: str, release:
         horizon_layer(work)
     side = SIDES.get(manifest.get("side", "both"), "Both")
     if not horizon:
-        # Old Sunrise API shapes that starling_compat gives back: the level list queries, and old ids.
-        old_shape = any(
-            re.search(r"\.(entities_in|all_entities|online_players)\s*\(", path.read_text(encoding="utf-8", errors="replace"))
-            or re.search(r"\.id\([^)]*\)\.as_str\(\)", path.read_text(encoding="utf-8", errors="replace"))
-            for path in (work / "src").rglob("*.rs"))
-        if old_shape:
-            compat(work)
+        # Old Sunrise API shapes that starling_compat gives back, without Horizon's port rules.
+        if has_old_sunrise_source(work):
+            inject_compat(work)
         legacy_sources(work)
     mod_deps = {}
     for dep_id, req in mod_requirements(manifest).items():

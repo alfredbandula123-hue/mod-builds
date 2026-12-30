@@ -374,6 +374,79 @@ def rewrite_legacy_parts(text: str) -> str:
     return text
 
 
+def strip_dangling_docs(text: str) -> str:
+    """Drop doc-comment lines left before a closing brace after methods were removed/moved."""
+    pattern = re.compile(r"(?m)^[ \t]*///[^\n]*\n(?:[ \t]*\n)*(?=[ \t]*\})")
+    prev = None
+    while prev != text:
+        prev = text
+        text = pattern.sub("", text)
+    return text
+
+
+def _method_snippet(text: str, start: int, mend: int) -> tuple[int, str]:
+    """Include contiguous doc comments directly above a method in its moved snippet."""
+    line_start = text.rfind("\n", 0, start) + 1
+    pos = line_start
+    while pos > 0:
+        prev_end = pos - 1
+        prev_start = text.rfind("\n", 0, prev_end) + 1
+        line = text[prev_start:prev_end].strip()
+        if line.startswith("///") or line.startswith("#["):
+            pos = prev_start
+            line_start = prev_start
+        else:
+            break
+    return line_start, text[line_start:mend]
+
+
+def extract_menu_clicked(text: str) -> tuple[str, str | None]:
+    """Take a global `Hooks::menu_clicked` method out of impl Hooks, for a MenuPart impl."""
+    m = re.search(r"\bimpl\s+Hooks\s+for\s+\w+\s*\{", mask_code(text))
+    if not m:
+        return text, None
+    open_brace = m.end() - 1
+    end = matched(mask_code(text), open_brace, "{", "}")
+    body = text[open_brace:end]
+    masked = mask_code(body)
+    head_re = re.compile(r"\bfn\s+menu_clicked\s*\(")
+    depth, i = 0, 0
+    while i < len(masked):
+        ch = masked[i]
+        if ch == "{":
+            depth += 1; i += 1; continue
+        if ch == "}":
+            depth -= 1; i += 1; continue
+        if depth == 1:
+            hm = head_re.match(masked, i)
+            if hm and (i == 0 or masked[i - 1] in "\n \t"):
+                sig_close = matched(masked, hm.end() - 1, "(", ")")
+                brace = masked.find("{", sig_close)
+                if brace != -1:
+                    mend = matched(masked, brace, "{", "}")
+                    abs_start = open_brace + i
+                    line_start, snippet = _method_snippet(text, abs_start, open_brace + mend)
+                    snippet = re.sub(r"(&mut\s+MenuClickedEvent)(?!\s*<)", r"\1<'_>", snippet)
+                    text = text[:line_start] + text[open_brace + mend:]
+                    return text, snippet
+        i += 1
+    return text, None
+
+
+def append_menu_clicked(text: str, snippet: str) -> str:
+    """Insert a moved global menu_clicked into the first MenuPart impl of this file."""
+    impls = list(_impl_blocks(text, "MenuPart"))
+    if not impls:
+        return text
+    _, _, mend, _ = impls[0]
+    body = snippet
+    # Make crate-root helper modules resolvable in the new module.
+    fm = re.search(r"\{\s*\n?", body)
+    if fm and "use crate::*;" not in body:
+        body = body[:fm.end()] + "\n        use crate::*;\n" + body[fm.end():]
+    return text[:mend - 1] + "\n" + body + "\n" + text[mend - 1:]
+
+
 def clean_imports(text: str) -> str:
     """Remove repeated names in `use mod_api::{...}` lists after renamed imports collapse."""
     def fix(m):

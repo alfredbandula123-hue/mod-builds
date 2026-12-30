@@ -599,7 +599,7 @@ def without_clashes(compat_text: str, own: set[tuple[str, str]]) -> str:
     return "".join(kept)
 
 
-def inject_compat(work: Path) -> None:
+def inject_compat(work: Path, horizon: bool = False) -> None:
     """Put `starling_compat` in a mod's crate and `use` it in every file of the mod's own crate."""
     src = work / "src"
     lib = src / "lib.rs"
@@ -608,7 +608,10 @@ def inject_compat(work: Path) -> None:
     manifest = (work / "sunrise-mod.toml").read_text(encoding="utf-8")
     elsewhere = {(work / m).resolve() for m in re.findall(r'"(src/[^"]+\.rs)"', manifest)}
     own = own_trait_methods(path for path in src.rglob("*.rs") if path.resolve() not in elsewhere)
-    (src / "starling_compat.rs").write_text(without_clashes(COMPAT.read_text(encoding="utf-8"), own),
+    compat_text = COMPAT.read_text(encoding="utf-8")
+    if not horizon:
+        compat_text = compat_text.replace("pub use mod_api::*;\n", "")
+    (src / "starling_compat.rs").write_text(without_clashes(compat_text, own),
                                             encoding="utf-8")
 
     def own_crate_file(path: Path) -> bool:
@@ -641,7 +644,7 @@ def compat(work: Path) -> None:
     print(f"mods: {work.name}: {(done.stdout + done.stderr).strip().splitlines()[-1:] or ''}")
     for path, data in kept.items():
         path.write_bytes(data)
-    inject_compat(work)
+    inject_compat(work, horizon=True)
 
 
 def has_old_sunrise_source(work: Path) -> bool:
@@ -959,6 +962,7 @@ def legacy_sources(work: Path) -> None:
                               "visuals.layer(&model_key).unwrap_or(&visuals.model)")
         if fixed != text:
             source.write_bytes(fixed.encode("utf-8"))
+    menu_hooks = []
     for source in (work / "src").rglob("*.rs"):
         code = source.read_text(encoding="utf-8")
         rewritten = code.replace("crate::game::Screen", "sunrise_gameplay_common::game::Screen")
@@ -974,6 +978,10 @@ def legacy_sources(work: Path) -> None:
         rewritten = source_compat.rewrite_old_commands(rewritten)
         rewritten = source_compat.rewrite_legacy_parts(rewritten)
         rewritten = source_compat.clean_imports(rewritten)
+        rewritten = source_compat.strip_dangling_docs(rewritten)
+        rewritten, menu_snippet = source_compat.extract_menu_clicked(rewritten)
+        if menu_snippet:
+            menu_hooks.append(menu_snippet)
         rewritten = rewritten.replace("Game::options_path()",
                                       "sunrise_gameplay_common::game::options_path()")
         if "use super::Game;" in rewritten:
@@ -1015,6 +1023,16 @@ def legacy_sources(work: Path) -> None:
                 pos = end
         if rewritten != code:
             source.write_bytes(rewritten.encode("utf-8"))
+    if menu_hooks:
+        for source in (work / "src").rglob("*.rs"):
+            code = source.read_text(encoding="utf-8")
+            if "impl MenuPart for" not in code:
+                continue
+            fixed = code
+            for snippet in menu_hooks:
+                fixed = source_compat.append_menu_clicked(fixed, snippet)
+            if fixed != code:
+                source.write_bytes(fixed.encode("utf-8"))
 
 
 def call_args(text: str, open_paren: int) -> tuple[int, int]:

@@ -521,7 +521,7 @@ pub fn old_command_event<'a>(
 pub enum GuiDraw {
     Blit {
         texture: String,
-        blend: mod_api::Blend,
+        blend: mod_api::client::hud_layout::Blend,
         x: i32,
         y: i32,
         w: i32,

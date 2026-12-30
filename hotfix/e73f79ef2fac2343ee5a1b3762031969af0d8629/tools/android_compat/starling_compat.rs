@@ -478,7 +478,7 @@ impl StarlingSummon for dyn mod_api::ServerHost + '_ {
         nbt: mod_api::Compound,
     ) -> Option<u32> {
         let level = self.level(dimension)?;
-        let entity = self.level_summon(level, kind, pos, nbt).ok()??;
+        let entity = level.summon(self, kind, pos, nbt).ok()??;
         Some(entity.id())
     }
 }

@@ -643,18 +643,57 @@ def short(path: str) -> str:
     return path
 
 
+# Game API changes that mixin helpers and their bindings need, by the changed function's name. This is
+# the game's contract, not a mod's: any mod whose row targets one of these functions gets the new shape.
+MIXIN_ADAPTATIONS = {
+    # `turn_player` returns bool (true when the player was turned) and names its deltas dx/dy;
+    # the old HEAD helper returned ControlFlow<()> and its bindings were xo/yo.
+    "turn_player": {
+        "bindings": {"xo": "dx", "yo": "dy"},
+        "helper": [("ControlFlow<()>", "ControlFlow<bool>"),
+                   ("ControlFlow::Break(())", "ControlFlow::Break(true)")],
+    },
+}
+
+
+def resolve_game_file(path: str) -> str | None:
+    """A source file named by an old mod's support-module row, under this game's layout, or None.
+    Tries the crate renames, the split crates, then a unique file whose path ends with the row's
+    `src/...` part. Never guesses between two files."""
+    if (ROOT / path).is_file():
+        return path
+    parts = path.split("/")
+    if len(parts) >= 3 and parts[0] == "crates":
+        rest = "/".join(parts[2:])
+        for crate in ("sunrise-client-gameplay", "sunrise-gameplay-common", "sunrise-gameplay",
+                      "sunrise-client", "sunrise-game"):
+            candidate = f"crates/{crate}/{rest}"
+            if (ROOT / candidate).is_file():
+                return candidate
+        # A unique file in another crate with the same `src/...` path (one module moved crate).
+        suffix = "/" + "/".join(parts[2:])
+        found = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "crates").glob("*/src/**/*")
+                       if p.is_file() and str(p.relative_to(ROOT)).startswith("crates/")
+                       and str(p.relative_to(ROOT)).endswith(suffix))
+        if len(found) == 1:
+            return found[0]
+    return None
+
+
 def retarget(mod_id: str, work: Path) -> list[str]:
     """Starling: a mod's `[native.*]` rows, made for Horizon's game or an older Sunrise, moved to this one.
     Horizon's crates are Sunrise's (`horizon_client` is `sunrise_client`); a target whose module moved is found in
     the staged game's function index by its type and name, when exactly one function there has them; a support
-    module's file is the same file under the renamed crate, the game crate's root, or the gameplay crate's file.
-    Old `sunrise_client::` unified-crate targets are found the same way in the split crates. Writes the manifest
-    back; returns what it could not place, for the build's log."""
+    module's file is the same file under the renamed or split crate, or the one file with the same `src/...`
+    path. A row whose target or support module is not in this game is left out, with a note in the log, so the
+    rest of the mod still builds. Old `sunrise_client::` unified-crate targets are found the same way in the
+    split crates. Writes the manifest back; returns what it could not place, for the build's log."""
     manifest_path = work / "sunrise-mod.toml"
     text = manifest_path.read_text(encoding="utf-8")
     horizon = "horizon_" in text or "crates/horizon-" in text
     old_sunrise = re.search(r'(?m)^\s*target\s*=\s*"sunrise_client::', text) or \
-        re.search(r'(?m)^\s*file\s*=\s*"crates/sunrise-client/', text)
+        re.search(r'(?m)^\s*file\s*=\s*"crates/sunrise-client/', text) or \
+        re.search(r'(?m)^\s*target\s*=\s*"sunrise_client_gameplay::', text)
     if not horizon and not old_sunrise:
         return []
     index_file = ROOT / "functions.json"
@@ -697,54 +736,76 @@ def retarget(mod_id: str, work: Path) -> list[str]:
 
     text = re.sub(r'(?m)^(\s*target\s*=\s*)"([^"]+)"', target_line, text)
 
+    bad_files = []
+
     def file_line(match: re.Match) -> str:
-        path = re.sub(r"crates/horizon-", "crates/sunrise-", match.group(2))
-        if not (ROOT / path).is_file():
-            moved = re.sub(r"^crates/sunrise-client/", "crates/sunrise-client-gameplay/", path)
-            if (ROOT / moved).is_file():
-                return f'{match.group(1)}"{moved}"'
-            unplaced.append(match.group(2))
-            path = "crates/sunrise-client/src/game.rs"
-        return f'{match.group(1)}"{path}"'
+        resolved = resolve_game_file(re.sub(r"crates/horizon-", "crates/sunrise-", match.group(2)))
+        if resolved is None:
+            bad_files.append(match.group(2))
+            return f'{match.group(1)}"{match.group(2)}"'
+        return f'{match.group(1)}"{resolved}"'
 
     text = re.sub(r'(?m)^(\s*file\s*=\s*)"(crates/[^"]+)"', file_line, text)
-    # Supercam 1.0.3's settings card hooks the old options page's private methods, which this game build does
-    # not copy for mods. Leave its card rows and module out: Sunrise's own native settings page shows the same
-    # registered settings, and the mod's setting_changed hook and FOV tick glue still run.
-    if mod_id == "supercam":
-        blocks = re.split(r"(?m)^(?=\[\[native\.)", text)
-        kept = []
-        dropped = []
-        for block in blocks:
-            if block.startswith("[[native.mixin]]") and any(
-                    f'target = "{target}"' in block for target in unplaced):
-                dropped.append("mixin")
-                continue
-            if block.startswith("[[native.module]]") and re.search(r'(?m)^\s*id\s*=\s*"card"\s*$', block):
-                dropped.append("card module")
+    # Rows this game cannot take (target or support module gone): leave them out and say so. A mod
+    # whose target moved to a private helper or was removed still builds for its other hooks.
+    blocks = re.split(r"(?m)^(?=\[\[native\.)", text)
+    kept, dropped = [], []
+    gone_modules = set()
+    for block in blocks:
+        if block.startswith("[[native.module]]"):
+            m = re.search(r'(?m)^\s*file\s*=\s*"([^"]+)"', block)
+            if m and m.group(1) in bad_files:
+                name = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"', block)
+                if name:
+                    gone_modules.add(name.group(1))
+                dropped.append(f"module {name.group(1) if name else '?'}")
                 continue
             kept.append(block)
-        if dropped:
-            text = "".join(kept)
-            unplaced = [target for target in unplaced if target not in text]
-            print(f"mods: {mod_id}: {', '.join(dropped)} left out: the options page methods are not copyable in "
-                  f"this build; Sunrise's built-in settings page is used")
-        # `turn_player` now returns bool (true when the player was turned) and names its deltas
-        # dx/dy; the old HEAD helper returned ControlFlow<()> and used xo/yo.
-        blocks = re.split(r"(?m)^(?=\[\[native\.)", text)
-        for i, block in enumerate(blocks):
-            if block.startswith("[[native.mixin]]") and "::turn_player\"" in block:
-                block = block.replace('value = "xo"', 'value = "dx"')
-                block = block.replace('value = "yo"', 'value = "dy"')
-                blocks[i] = block
-        text = "".join(blocks)
-        turn_helper = work / "src" / "mixins" / "turn.rs"
-        if turn_helper.is_file():
-            code = turn_helper.read_text(encoding="utf-8")
-            fixed = code.replace("ControlFlow<()>", "ControlFlow<bool>")
-            fixed = fixed.replace("ControlFlow::Break(())", "ControlFlow::Break(true)")
+            continue
+        if block.startswith("[[native.mixin]]"):
+            m = re.search(r'(?m)^\s*target\s*=\s*"([^"]+)"', block)
+            helper = re.search(r'(?m)^\s*helper\s*=\s*"([^"]+)"', block)
+            if m and m.group(1) in unplaced:
+                dropped.append(f"mixin {m.group(1).split('::')[-1]}")
+                continue
+            if helper and gone_modules:
+                helper_path = work / helper.group(1)
+                helper_text = helper_path.read_text(encoding="utf-8") if helper_path.is_file() else ""
+                if any(re.search(r"\b" + re.escape(name) + r"\s*::", helper_text) for name in gone_modules):
+                    dropped.append(f"mixin {m.group(1).split('::')[-1] if m else '?'}")
+                    continue
+            kept.append(block)
+            continue
+        kept.append(block)
+    if dropped:
+        text = "".join(kept)
+        unplaced = [target for target in unplaced if target not in text]
+        print(f"mods: {mod_id}: left out rows this game cannot copy: {', '.join(dropped)}", flush=True)
+    # Game API changes in the kept rows: binding names and helper return shapes, by target function.
+    blocks = re.split(r"(?m)^(?=\[\[native\.)", text)
+    for i, block in enumerate(blocks):
+        if not block.startswith("[[native.mixin]]"):
+            continue
+        target = re.search(r'(?m)^\s*target\s*=\s*"([^"]+)"', block)
+        if not target:
+            continue
+        name = short(target.group(1)).split("::")[-1]
+        adapt = MIXIN_ADAPTATIONS.get(name)
+        if not adapt:
+            continue
+        for old, new_name in adapt["bindings"].items():
+            block = block.replace(f'value = "{old}"', f'value = "{new_name}"')
+        blocks[i] = block
+        helper = re.search(r'(?m)^\s*helper\s*=\s*"([^"]+)"', block)
+        if helper and (work / helper.group(1)).is_file():
+            path = work / helper.group(1)
+            code = path.read_text(encoding="utf-8")
+            fixed = code
+            for old, new_text in adapt["helper"]:
+                fixed = fixed.replace(old, new_text)
             if fixed != code:
-                turn_helper.write_text(fixed, encoding="utf-8")
+                path.write_text(fixed, encoding="utf-8")
+    text = "".join(blocks)
     # Bindings' types and the rest: the crates under their Sunrise names, and the old game type name.
     text = HORIZON_CRATE.sub("sunrise_", text)
     text = text.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")

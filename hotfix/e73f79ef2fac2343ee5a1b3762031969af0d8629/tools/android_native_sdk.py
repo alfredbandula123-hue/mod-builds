@@ -822,7 +822,7 @@ def retarget(mod_id: str, work: Path) -> list[str]:
         rewritten = rewritten.replace("crate::game::Game", "crate::game::ClientGame")
         rewritten = rewrite_attachment_codecs(rewritten)
         rewritten = re.sub(r"\b([\w.]+\.id\((?:host|&\*host|&host|server|&\*server|client)\))\s*(==|!=)\s*(\"(?:[^\"\\]|\\.)*\")",
-                           r"\1 \2 Some(\3)", rewritten)
+                           r"\1.as_deref() \2 Some(\3)", rewritten)
         rewritten = rewritten.replace("use super::Game;", "use super::ClientGame;")
         # ButtonState.label was renamed to ButtonState.message; old mods assign `state.label = ...`.
         if "Button::new" in rewritten:
@@ -1037,7 +1037,7 @@ def legacy_sources(work: Path) -> None:
         rewritten = rewritten.replace("crate::game::Game", "crate::game::ClientGame")
         rewritten = rewrite_attachment_codecs(rewritten)
         rewritten = re.sub(r"\b([\w.]+\.id\((?:host|&\*host|&host|server|&\*server|client)\))\s*(==|!=)\s*(\"(?:[^\"\\]|\\.)*\")",
-                           r"\1 \2 Some(\3)", rewritten)
+                           r"\1.as_deref() \2 Some(\3)", rewritten)
         rewritten = rewritten.replace("Game::options_path()",
                                       "sunrise_gameplay_common::game::options_path()")
         if "use super::Game;" in rewritten:

@@ -232,8 +232,8 @@ def rewrite_sunrise_ids(text: str) -> str:
     """Old `.id(host)` returned a plain string; now it is an `Option` (`RegistryName` or `&str`)."""
     comments_masked = mask_comments(text)
     out, pos = [], 0
+    text = text.replace('.as_deref().unwrap_or("")', '.map(|__id| __id.to_string()).unwrap_or_default()')
     patterns = [
-        (re.compile(r"\.as_deref\(\)\s*\.unwrap_or\(\"\\"\)"), lambda m, o: ".map(|__id| __id.to_string()).unwrap_or_default()"),
         (re.compile(rf"(\.id\(\s*{ID_ARG}\s*\))\s*\.unwrap_or_default\(\)"),
          lambda m, o: f"{m.group(1)}.as_deref().unwrap_or(\"\")"),
         (re.compile(rf"(\.id\(\s*{ID_ARG}\s*\))\s*\.as_str\(\)"),

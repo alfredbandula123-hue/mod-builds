@@ -884,7 +884,7 @@ def helper_files(work: Path) -> list[Path]:
 # position/id into `EntityCore`. The shape is the game's, not a mod's: every helper file gets it.
 GAME_FIELD_MOVES = (
     # A field path can be split across lines (`game\n.settings`), so keep the gap.
-    (re.compile(r"\bgame(\s*)\.(screen|gui|cursor|settings|debug|pause_menu|physical_keys)\b"),
+    (re.compile(r"\bgame(\s*)\.(screen|gui|cursor|settings|debug|pause_menu|physical_keys|remote)\b"),
      lambda m: f"game{m.group(1)}.client.{m.group(2)}"),
     (re.compile(r"\bgame\.ui\.options\b"), "game.client.chat_ui.options"),
     (re.compile(r"\bgame\.keys\."), "game.client.keys."),
@@ -897,6 +897,8 @@ GAME_FIELD_MOVES = (
      "use super::ClientGame as Game;\nuse sunrise_gameplay_common::game::Screen;"),
     (re.compile(r"\buse\s+super::Game;"), "use super::ClientGame as Game;"),
     (re.compile(r"\bsuper::Screen::"), "sunrise_gameplay_common::game::Screen::"),
+    (re.compile(r"\bcrate::game::Screen\b"), "sunrise_gameplay_common::game::Screen"),
+    (re.compile(r"\buse\s+crate::game::Game\s*;"), "use crate::game::ClientGame as Game;"),
     # Entity position and id moved into `core` (`EntityCore`).
     (re.compile(r"\blet\s+p\s*=\s*m\.position;"), "let p = m.core.position;"),
     (re.compile(r"\bplayers\.get\(&m\.id\)"), "players.get(&m.core.id)"),
@@ -931,7 +933,10 @@ def legacy_sources(work: Path) -> None:
             source.write_bytes(fixed.encode("utf-8"))
     for source in (work / "src").rglob("*.rs"):
         code = source.read_text(encoding="utf-8")
-        rewritten = code.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")
+        rewritten = code.replace("crate::game::Screen", "sunrise_gameplay_common::game::Screen")
+        rewritten = re.sub(r"\buse\s+crate::game::Game\s*;", "use crate::game::ClientGame as Game;", rewritten)
+        rewritten = re.sub(r"\bgame\.load_advancements\(\);", "", rewritten)
+        rewritten = rewritten.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")
         rewritten = rewritten.replace("crate::game::Game", "crate::game::ClientGame")
         rewritten = rewritten.replace("Game::options_path()",
                                       "sunrise_gameplay_common::game::options_path()")

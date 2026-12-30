@@ -820,6 +820,9 @@ def retarget(mod_id: str, work: Path) -> list[str]:
         rewritten = HORIZON_CRATE.sub("sunrise_", code)
         rewritten = rewritten.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")
         rewritten = rewritten.replace("crate::game::Game", "crate::game::ClientGame")
+        rewritten = rewrite_attachment_codecs(rewritten)
+        rewritten = re.sub(r"\b([\w.]+\.id\((?:host|&\*host|&host|server|&\*server|client)\))\s*(==|!=)\s*(\"(?:[^\"\\]|\\.)*\")",
+                           r"\1 \2 Some(\3)", rewritten)
         rewritten = rewritten.replace("use super::Game;", "use super::ClientGame;")
         # ButtonState.label was renamed to ButtonState.message; old mods assign `state.label = ...`.
         if "Button::new" in rewritten:
@@ -909,6 +912,95 @@ GAME_FIELD_MOVES = (
 )
 
 
+def _wrap_ok_some(block: str, field: str, new_params: str) -> str:
+    """Turn a closure field `encode: |v| Ok(x)` into `encode: |v, _ctx| Ok(Some(x))` (and like decode
+    fields: only the parameter list changes). Works on one `AttachmentCodec`/`AttachmentSyncCodec` literal."""
+    pattern = re.compile(rf"(\b{field}\s*:\s*)\|([^|]*)\|")
+    m = pattern.search(block)
+    if not m:
+        return block
+    old_params = [p.strip() for p in m.group(2).split(",") if p.strip()]
+    if field == "encode":
+        if old_params and old_params[-1] in ("_ctx", "ctx", "cx"):
+            return block
+        if "initial" in old_params or len(old_params) >= 2:
+            params = f"{old_params[0]}, _ctx, {', '.join(old_params[1:])}"
+        elif new_params == "sync":
+            params = f"{old_params[0] if old_params else '_v'}, _ctx, _initial"
+        else:
+            params = f"{old_params[0] if old_params else '_v'}, _ctx"
+    else:
+        if old_params and old_params[-1] in ("_ctx", "ctx", "cx"):
+            return block
+        params = f"{old_params[0] if old_params else '_c'}, _ctx"
+    start = m.start()
+    block = block[:start] + m.group(1) + "|" + params + "|" + block[m.end():]
+    if field == "encode":
+        # Wrap the Ok(..) expression's value in Some(..), matching its parentheses.
+        pos = m.start() + len(m.group(1)) + len(params) + 3
+        om = re.search(r"Ok\s*\(", block[pos:])
+        if om:
+            op = pos + om.end() - 1
+            depth, i = 0, op
+            while i < len(block):
+                if block[i] == "(":
+                    depth += 1
+                elif block[i] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            if i < len(block):
+                inner = block[op + 1:i]
+                if not re.match(r"\s*Some\s*\(", inner):
+                    block = block[:op + 1] + "Some(" + inner + ")" + block[i:]
+    return block
+
+
+def rewrite_attachment_codecs(text: str) -> str:
+    """Older Sunrise mods write attachment codec closures with the old arity: `encode: |v| Ok(x)` and
+    `.sync(AttachmentCodec { .. })`. Bring them to this API's `AttachmentCodec`/`AttachmentSyncCodec`
+    shapes: a `&CodecContext` argument, `Ok(Some(x))` from encode, and a sync codec of its own."""
+    # `.sync(AttachmentCodec { .. })` is a sync codec literal in the old API.
+    text = re.sub(r"\.sync\s*\(\s*AttachmentCodec\s*\{", ".sync(AttachmentSyncCodec {", text)
+    out, pos = [], 0
+    pattern = re.compile(r"\bAttachment(?:Sync)?Codec\s*\{")
+    while True:
+        m = pattern.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:m.start()])
+        brace = m.end() - 1
+        depth, i = 0, brace
+        while i < len(text):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if i >= len(text):
+            out.append(text[m.start():])
+            break
+        kind = "sync" if "SyncCodec" in m.group(0) else "disk"
+        block = text[m.start():m.end()]
+        body = text[brace + 1:i]
+        before = body
+        body = _wrap_ok_some(body, "encode", kind)
+        body = _wrap_ok_some(body, "decode", kind)
+        out.append(block + body + "}")
+        pos = i + 1
+    text = "".join(out)
+    # `.sync(codec)` where `codec` is an AttachmentCodec value or const: wrap its codecs as a sync codec.
+    for name in set(re.findall(r"\b(?:let|const)\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*AttachmentCodec\b", text)):
+        arm = (f"AttachmentSyncCodec {{ encode: |__v, __cx, _| ({name}.encode)(__v, __cx), "
+               f"decode: |__c, __cx| ({name}.decode)(__c, __cx) }}")
+        text = re.sub(rf"\.sync\s*\(\s*{re.escape(name)}\s*\)", f".sync({arm})", text)
+    return text
+
+
 def legacy_sources(work: Path) -> None:
     """Old Sunrise sources brought to names this build has: the game type `Game` is `ClientGame` now,
     its client state moved under `game.client`, `ButtonState.label` is `ButtonState.message`, and the
@@ -938,6 +1030,9 @@ def legacy_sources(work: Path) -> None:
         rewritten = re.sub(r"\bgame\.load_advancements\(\);", "", rewritten)
         rewritten = rewritten.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")
         rewritten = rewritten.replace("crate::game::Game", "crate::game::ClientGame")
+        rewritten = rewrite_attachment_codecs(rewritten)
+        rewritten = re.sub(r"\b([\w.]+\.id\((?:host|&\*host|&host|server|&\*server|client)\))\s*(==|!=)\s*(\"(?:[^\"\\]|\\.)*\")",
+                           r"\1 \2 Some(\3)", rewritten)
         rewritten = rewritten.replace("Game::options_path()",
                                       "sunrise_gameplay_common::game::options_path()")
         if "use super::Game;" in rewritten:
@@ -1164,6 +1259,13 @@ def stage_package(path: Path, folder: Path, template: str, commit: str, release:
         horizon_layer(work)
     side = SIDES.get(manifest.get("side", "both"), "Both")
     if not horizon:
+        # Old Sunrise API shapes that starling_compat gives back: the level list queries, and old ids.
+        old_shape = any(
+            re.search(r"\.(entities_in|all_entities|online_players)\s*\(", path.read_text(encoding="utf-8", errors="replace"))
+            or re.search(r"\.id\([^)]*\)\.as_str\(\)", path.read_text(encoding="utf-8", errors="replace"))
+            for path in (work / "src").rglob("*.rs"))
+        if old_shape:
+            compat(work)
         legacy_sources(work)
     mod_deps = {}
     for dep_id, req in mod_requirements(manifest).items():

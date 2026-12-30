@@ -728,6 +728,7 @@ def retarget(mod_id: str, work: Path) -> list[str]:
         found = [k for k in index if k.split("::")[0] in crates and short(k).split("::")[-1] == name]
         if len(found) == 1:
             return found[0]
+        print(f"mods: {mod_id}: target {target}: {len(found)} candidates {found[:4]}", flush=True)
         unplaced.append(target)
         return renamed
 
@@ -859,54 +860,76 @@ def retarget(mod_id: str, work: Path) -> list[str]:
     return unplaced
 
 
+def helper_files(work: Path) -> list[Path]:
+    """The files of a mod's package that run inside the game's own code: its `src/native/` helper
+    folder (where old Sunrise mods kept game-internal glue) and the support modules and mixin helpers
+    its manifest names. Their code sees the game's types as they were; the mod's own API crate does not."""
+    found = set((work / "src" / "native").rglob("*.rs")) if (work / "src" / "native").is_dir() else set()
+    manifest = work / "sunrise-mod.toml"
+    if manifest.is_file():
+        text = manifest.read_text(encoding="utf-8")
+        for pattern in (r'(?m)^\s*source\s*=\s*"([^"]+)"', r'(?m)^\s*helper\s*=\s*"([^"]+)"'):
+            for m in re.finditer(pattern, text):
+                path = work / m.group(1)
+                if path.is_file() and path.suffix == ".rs":
+                    found.add(path)
+    return sorted(found)
+
+
+# Old game-internal field paths over the current client game: Daylight moved the client's state
+# under `game.client`, entities under `game.entities`, `Screen` into gameplay-common, and entity
+# position/id into `EntityCore`. The shape is the game's, not a mod's: every helper file gets it.
+GAME_FIELD_MOVES = (
+    (re.compile(r"\bgame\.screen\b"), "game.client.screen"),
+    (re.compile(r"\bgame\.ui\.options\b"), "game.client.chat_ui.options"),
+    (re.compile(r"\bgame\.gui\b"), "game.client.gui"),
+    (re.compile(r"\bgame\.cursor\b"), "game.client.cursor"),
+    (re.compile(r"\bgame\.settings\b"), "game.client.settings"),
+    (re.compile(r"\bgame\.keys\."), "game.client.keys."),
+    (re.compile(r"\bgame\.physical_keys\b"), "game.client.physical_keys"),
+    (re.compile(r"\bgame\.debug\b"), "game.client.debug"),
+    (re.compile(r"\bgame\.pause_menu\b"), "game.client.pause_menu"),
+    (re.compile(r"\bgame\.mod_screen\b(?!\s*\()"), "game.mod_screen()"),
+    (re.compile(r"\bgame\.(mobs|item_frames|paintings|armor_stands|cushions|boats|carts|dropped)\b"),
+     r"game.entities.\1"),
+    (re.compile(r"\bgame\.res\.mob_data\(\)\.cem\b"), "game.client_res().client_mob_data().cem"),
+    # `Screen` is in gameplay-common now; the client game's old `super::{Game, Screen}` import.
+    (re.compile(r"\buse\s+super::\{\s*Game\s*,\s*Screen\s*\};"),
+     "use super::ClientGame as Game;\nuse sunrise_gameplay_common::game::Screen;"),
+    (re.compile(r"\buse\s+super::Game;"), "use super::ClientGame as Game;"),
+    (re.compile(r"\bsuper::Screen::"), "sunrise_gameplay_common::game::Screen::"),
+    # Entity position and id moved into `core` (`EntityCore`).
+    (re.compile(r"\blet\s+p\s*=\s*m\.position;"), "let p = m.core.position;"),
+    (re.compile(r"\bplayers\.get\(&m\.id\)"), "players.get(&m.core.id)"),
+    (re.compile(r"\[[a-z]\.position\.x,\s*[a-z]\.position\.y,\s*[a-z]\.position\.z\],\s*\"minecraft:(armor_stand|minecart)\""),
+     lambda m: m.group(0).replace(".position.", ".core.position.")),
+    (re.compile(r"\b([bmis])\.position\."),
+     lambda m: m.group(1) + ".core.position." if m.group(1) in "bmis" else m.group(0)),
+)
+
+
 def legacy_sources(work: Path) -> None:
-    """Old Sunrise sources brought to names this build has: the game type `Game` is `ClientGame` now, and
-    `ButtonState.label` is `ButtonState.message` (Pingwheel 0.5.5 and earlier assign `state.label = ...`)."""
-    if work.name == "frontier":
-        # Frontier 1.0.4's native helper used the Nov 26 game internals: the client fields moved under
-        # `game.client`, `Screen` lives in gameplay-common, entities moved under `game.entities`, and mob
-        # models are per-kind visuals now.
-        for source in (work / "src" / "native").rglob("*.rs"):
-            text = source.read_text(encoding="utf-8")
-            fixed = text
-            fixed = fixed.replace("use super::{Game, Screen};",
-                                  "use super::ClientGame as Game;\nuse sunrise_gameplay_common::game::Screen;")
-            fixed = fixed.replace("use super::Game;", "use super::ClientGame as Game;")
-            fixed = fixed.replace("super::Screen::", "sunrise_gameplay_common::game::Screen::")
-            fixed = fixed.replace("game.screen", "game.client.screen")
-            fixed = fixed.replace("game.ui.options", "game.client.chat_ui.options")
-            fixed = fixed.replace("game.gui.", "game.client.gui.")
-            fixed = fixed.replace("game.cursor.", "game.client.cursor.")
-            fixed = re.sub(r"\bgame(\s*)\.settings\b", r"game\1.client.settings", fixed)
-            fixed = fixed.replace("game.keys.", "game.client.keys.")
-            fixed = fixed.replace("game.physical_keys", "game.client.physical_keys")
-            fixed = fixed.replace("game.mod_screen.is_none()", "game.mod_screen().is_none()")
-            fixed = fixed.replace("game.debug", "game.client.debug")
-            fixed = fixed.replace("game.pause_menu", "game.client.pause_menu")
-            fixed = re.sub(r"\bgame\.(mobs|item_frames|paintings|armor_stands|cushions|boats|carts|dropped)\b",
-                           r"game.entities.\1", fixed)
-            fixed = fixed.replace("game.res.mob_data().cem", "game.client_res().client_mob_data().cem")
-            # Entity position and id moved into `core` (`EntityCore`).
-            fixed = fixed.replace("let p = m.position;", "let p = m.core.position;")
-            fixed = fixed.replace("players.get(&m.id)", "players.get(&m.core.id)")
-            fixed = fixed.replace('[s.position.x, s.position.y, s.position.z], "minecraft:armor_stand"',
-                                  '[s.core.position.x, s.core.position.y, s.core.position.z], "minecraft:armor_stand"')
-            fixed = fixed.replace('b.position.', 'b.core.position.')
-            fixed = fixed.replace('[m.position.x, m.position.y, m.position.z], "minecraft:minecart"',
-                                  '[m.core.position.x, m.core.position.y, m.core.position.z], "minecraft:minecart"')
-            fixed = fixed.replace("i.position.", "i.core.position.")
-            old_body = ("    let (model_key, texture) = sunrise_client::mobs::render::body(m);\n"
-                        "    let id = m.kind.id.as_str();\n")
-            new_body = ("    let models = game.client_res().client_mob_models();\n"
-                        "    let id = m.kind.id.as_str();\n"
-                        "    let Some(visuals) = models.get(id) else { return Face::None };\n"
-                        "    let (model_key, texture) = sunrise_client::mobs::render::body(m, visuals);\n")
-            if old_body in fixed:
-                fixed = fixed.replace(old_body, new_body)
-            fixed = fixed.replace("m.kind.layer(&model_key).unwrap_or(&m.kind.model)",
-                                  "visuals.layer(&model_key).unwrap_or(&visuals.model)")
-            if fixed != text:
-                source.write_bytes(fixed.encode("utf-8"))
+    """Old Sunrise sources brought to names this build has: the game type `Game` is `ClientGame` now,
+    its client state moved under `game.client`, `ButtonState.label` is `ButtonState.message`, and the
+    screen hooks take a mutable host. Applied to every helper file the manifest names and to
+    `src/native/`, for every mod."""
+    for source in helper_files(work):
+        text = source.read_text(encoding="utf-8")
+        fixed = text
+        for pattern, replacement in GAME_FIELD_MOVES:
+            fixed = pattern.sub(replacement, fixed) if callable(replacement) else pattern.sub(lambda _, r=replacement: r, fixed)
+        old_body = ("    let (model_key, texture) = sunrise_client::mobs::render::body(m);\n"
+                    "    let id = m.kind.id.as_str();\n")
+        new_body = ("    let models = game.client_res().client_mob_models();\n"
+                    "    let id = m.kind.id.as_str();\n"
+                    "    let Some(visuals) = models.get(id) else { return Face::None };\n"
+                    "    let (model_key, texture) = sunrise_client::mobs::render::body(m, visuals);\n")
+        if old_body in fixed:
+            fixed = fixed.replace(old_body, new_body)
+        fixed = fixed.replace("m.kind.layer(&model_key).unwrap_or(&m.kind.model)",
+                              "visuals.layer(&model_key).unwrap_or(&visuals.model)")
+        if fixed != text:
+            source.write_bytes(fixed.encode("utf-8"))
     for source in (work / "src").rglob("*.rs"):
         code = source.read_text(encoding="utf-8")
         rewritten = code.replace("crate::game::Game<'_>", "crate::game::ClientGame<'_>")
@@ -916,8 +939,6 @@ def legacy_sources(work: Path) -> None:
         if "use super::Game;" in rewritten:
             rewritten = rewritten.replace("use super::Game;", "use super::ClientGame;")
             rewritten = re.sub(r"\bGame\b", "ClientGame", rewritten)
-        if "use super::ClientGame;" in rewritten or "crate::game::ClientGame" in rewritten:
-            rewritten = re.sub(r"\bgame\.settings\b", "game.client.settings", rewritten)
         if "Button::new" in rewritten:
             rewritten = re.sub(r"\bstate\.label(\s*=)", r"state.message\1", rewritten)
         # The screen hooks take a mutable client host now (and the same event structs).

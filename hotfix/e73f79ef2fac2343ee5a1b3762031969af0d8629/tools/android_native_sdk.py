@@ -961,8 +961,13 @@ def rewrite_attachment_codecs(text: str) -> str:
     """Older Sunrise mods write attachment codec closures with the old arity: `encode: |v| Ok(x)` and
     `.sync(AttachmentCodec { .. })`. Bring them to this API's `AttachmentCodec`/`AttachmentSyncCodec`
     shapes: a `&CodecContext` argument, `Ok(Some(x))` from encode, and a sync codec of its own."""
+    # The sync codec name may not be imported where the old mod only imported `AttachmentCodec`:
+    # name it by the module that gives its disk codec.
+    sync_name = ("sunrise_mod_runtime::attachments::AttachmentSyncCodec"
+                 if "sunrise_mod_runtime::attachments" in text and "mod_api::" not in text
+                 else "mod_api::AttachmentSyncCodec")
     # `.sync(AttachmentCodec { .. })` is a sync codec literal in the old API.
-    text = re.sub(r"\.sync\s*\(\s*AttachmentCodec\s*\{", ".sync(AttachmentSyncCodec {", text)
+    text = re.sub(r"\.sync\s*\(\s*AttachmentCodec\s*\{", f".sync({sync_name} {{", text)
     out, pos = [], 0
     pattern = re.compile(r"\bAttachment(?:Sync)?Codec\s*\{")
     while True:
@@ -995,7 +1000,7 @@ def rewrite_attachment_codecs(text: str) -> str:
     text = "".join(out)
     # `.sync(codec)` where `codec` is an AttachmentCodec value or const: wrap its codecs as a sync codec.
     for name in set(re.findall(r"\b(?:let|const)\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*AttachmentCodec\b", text)):
-        arm = (f"AttachmentSyncCodec {{ encode: |__v, __cx, _| ({name}.encode)(__v, __cx), "
+        arm = (f"{sync_name} {{ encode: |__v, __cx, _| ({name}.encode)(__v, __cx), "
                f"decode: |__c, __cx| ({name}.decode)(__c, __cx) }}")
         text = re.sub(rf"\.sync\s*\(\s*{re.escape(name)}\s*\)", f".sync({arm})", text)
     return text

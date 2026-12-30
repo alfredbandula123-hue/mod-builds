@@ -880,16 +880,12 @@ def helper_files(work: Path) -> list[Path]:
 # under `game.client`, entities under `game.entities`, `Screen` into gameplay-common, and entity
 # position/id into `EntityCore`. The shape is the game's, not a mod's: every helper file gets it.
 GAME_FIELD_MOVES = (
-    (re.compile(r"\bgame\.screen\b"), "game.client.screen"),
+    # A field path can be split across lines (`game\n.settings`), so keep the gap.
+    (re.compile(r"\bgame(\s*)\.(screen|gui|cursor|settings|debug|pause_menu|physical_keys)\b"),
+     lambda m: f"game{m.group(1)}.client.{m.group(2)}"),
     (re.compile(r"\bgame\.ui\.options\b"), "game.client.chat_ui.options"),
-    (re.compile(r"\bgame\.gui\b"), "game.client.gui"),
-    (re.compile(r"\bgame\.cursor\b"), "game.client.cursor"),
-    (re.compile(r"\bgame\.settings\b"), "game.client.settings"),
     (re.compile(r"\bgame\.keys\."), "game.client.keys."),
-    (re.compile(r"\bgame\.physical_keys\b"), "game.client.physical_keys"),
-    (re.compile(r"\bgame\.debug\b"), "game.client.debug"),
-    (re.compile(r"\bgame\.pause_menu\b"), "game.client.pause_menu"),
-    (re.compile(r"\bgame\.mod_screen\b(?!\s*\()"), "game.mod_screen()"),
+    (re.compile(r"\bgame\s*\.mod_screen\b(?!\s*\()"), "game.mod_screen()"),
     (re.compile(r"\bgame\.(mobs|item_frames|paintings|armor_stands|cushions|boats|carts|dropped)\b"),
      r"game.entities.\1"),
     (re.compile(r"\bgame\.res\.mob_data\(\)\.cem\b"), "game.client_res().client_mob_data().cem"),

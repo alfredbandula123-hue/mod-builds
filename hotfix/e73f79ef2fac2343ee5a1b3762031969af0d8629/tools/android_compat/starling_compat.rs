@@ -514,3 +514,142 @@ pub fn old_command_event<'a>(
         source,
     }
 }
+
+
+// --- Old GUI drawing/menu screen types over this API's DrawContext and MenuScreen. ---
+
+pub enum GuiDraw {
+    Blit {
+        texture: String,
+        blend: mod_api::Blend,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        uv: [f32; 2],
+        src: [i32; 2],
+        tex: [i32; 2],
+        color: u32,
+    },
+}
+
+pub trait StarlingOldGuiPaint {
+    fn gui_paint(&mut self, draws: &[GuiDraw]) -> Result<(), mod_api::GuiDrawError>;
+}
+
+impl StarlingOldGuiPaint for dyn mod_api::DrawContext + '_ {
+    fn gui_paint(&mut self, draws: &[GuiDraw]) -> Result<(), mod_api::GuiDrawError> {
+        self.draw_gui(&mut |canvas| {
+            for draw in draws {
+                match draw {
+                    GuiDraw::Blit { texture, blend, x, y, w, h, uv, src, tex, color } => {
+                        let region = mod_api::GuiBlitRegion::new(*uv, *src, *tex);
+                        canvas.blit(
+                            texture,
+                            [*x as f32, *y as f32, *w as f32, *h as f32],
+                            region,
+                            *color,
+                            *blend,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+pub struct MenuClosedEvent {
+    pub uuid: u128,
+    pub window: i32,
+}
+
+pub struct EntityTickListenedEvent;
+
+#[derive(Clone, Debug, Default)]
+pub struct Screen {
+    pub width: f32,
+    pub height: f32,
+    pub slots: Vec<Option<mod_api::ScreenSlot>>,
+    pub inventory_x: f32,
+    pub inventory_y: f32,
+    pub inventory_label: Option<[f32; 2]>,
+    pub title_label: Option<[f32; 2]>,
+    pub own_labels: bool,
+    pub own_background: bool,
+}
+
+pub struct ScreenEvent<'a> {
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+pub struct ScreenDrawEvent<'a> {
+    pub origin: [f32; 2],
+    pub data: &'a [i32],
+    pub draw: &'a mut dyn mod_api::DrawContext,
+}
+
+pub struct ScreenClickEvent<'a> {
+    pub right: bool,
+    pub at: [f32; 2],
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+pub struct ScreenTooltipEvent<'a> {
+    pub data: &'a [i32],
+    pub at: [f32; 2],
+    pub lines: &'a mut Vec<(mod_api::Text, u32)>,
+}
+
+pub trait OldMenuScreen: Send + Sync + 'static {
+    fn screen(&self, _host: &dyn mod_api::Host, _event: &mut ScreenEvent<'_>) -> Option<Screen> {
+        None
+    }
+    fn screen_draw(&self, _host: &dyn mod_api::ClientHost, _event: &mut ScreenDrawEvent<'_>) {}
+    fn screen_click(&self, _host: &dyn mod_api::ClientHost, _event: &mut ScreenClickEvent<'_>) -> Option<i32> {
+        None
+    }
+    fn screen_tooltip(&self, _host: &dyn mod_api::ClientHost, _event: &mut ScreenTooltipEvent<'_>) {}
+}
+
+pub fn old_menu_screen_factory<P: OldMenuScreen>(
+    part: P,
+) -> impl mod_api::MenuScreenFactory {
+    let part = std::sync::Arc::new(part);
+    move |host: &dyn mod_api::ClientHost, _open: mod_api::MenuScreenOpen<'_>| {
+        let mut event = ScreenEvent { _marker: core::marker::PhantomData };
+        let old = part.screen(host, &mut event)?;
+        let layout = mod_api::MenuScreenLayout {
+            width: old.width,
+            height: old.height,
+            slots: old.slots,
+            inventory_x: old.inventory_x,
+            inventory_y: old.inventory_y,
+            inventory_label: old.inventory_label,
+            title_label: old.title_label,
+            own_labels: old.own_labels,
+            own_background: old.own_background,
+            ..Default::default()
+        };
+        let draw_part = part.clone();
+        let screen = mod_api::MenuScreen::new(layout).with_draw(move |host, frame, ctx| {
+            let mut ev = ScreenDrawEvent { origin: frame.origin, data: frame.data, draw: ctx };
+            draw_part.screen_draw(host, &mut ev);
+        });
+        let click_part = part.clone();
+        let screen = screen.with_click(move |host, frame, right| {
+            let mut ev = ScreenClickEvent {
+                right,
+                at: frame.at,
+                _marker: core::marker::PhantomData,
+            };
+            click_part.screen_click(host, &mut ev)
+        });
+        let tip_part = part.clone();
+        let screen = screen.with_tooltip(move |host, frame, _slot, lines| {
+            let mut ev = ScreenTooltipEvent { data: frame.data, at: frame.at, lines };
+            tip_part.screen_tooltip(host, &mut ev);
+        });
+        Some(screen)
+    }
+}

@@ -972,6 +972,7 @@ def legacy_sources(work: Path) -> None:
         rewritten = source_compat.rewrite_creative_tab(rewritten)
         rewritten = source_compat.rewrite_legacy_hooks(rewritten)
         rewritten = source_compat.rewrite_old_commands(rewritten)
+        rewritten = source_compat.rewrite_legacy_parts(rewritten)
         rewritten = source_compat.clean_imports(rewritten)
         rewritten = rewritten.replace("Game::options_path()",
                                       "sunrise_gameplay_common::game::options_path()")

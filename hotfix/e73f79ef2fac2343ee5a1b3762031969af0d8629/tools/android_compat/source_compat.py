@@ -287,6 +287,93 @@ def rewrite_creative_tab(text: str) -> str:
     return out
 
 
+def _impl_blocks(text: str, trait: str):
+    """Yield (type, open_brace, end, methods) for `impl <trait> for <Type> { ... }`."""
+    masked = mask_code(text)
+    pat = re.compile(rf"\bimpl\s+{re.escape(trait)}\s+for\s+(\w+)\s*\{{")
+    for m in pat.finditer(masked):
+        open_brace = m.end() - 1
+        end = matched(masked, open_brace, "{", "}")
+        body = masked[open_brace:end]
+        methods = []
+        depth, i, head_re = 0, 0, re.compile(r"\bfn\s+(\w+)\s*\(")
+        while i < len(body):
+            ch = body[i]
+            if ch == "{":
+                depth += 1; i += 1; continue
+            if ch == "}":
+                depth -= 1; i += 1; continue
+            if depth == 1:
+                hm = head_re.match(body, i)
+                if hm and (i == 0 or body[i - 1] in "\n \t"):
+                    sig_close = matched(body, hm.end() - 1, "(", ")")
+                    brace = body.find("{", sig_close)
+                    if brace != -1:
+                        mend = matched(body, brace, "{", "}")
+                        methods.append((hm.group(1), open_brace + i, open_brace + brace, open_brace + mend))
+                        i = mend
+                        continue
+            i += 1
+        yield m.group(1), open_brace, end, methods
+
+
+def rewrite_legacy_parts(text: str) -> str:
+    """Old menu/block-entity parts: move removed screen methods to compat and register old screens."""
+    if "MenuPart" not in text and "BlockEntityPart" not in text:
+        return text
+    moved_menu = []  # method source for MenuPart impl
+    screen_types = {}
+    # Move old screen methods out of MenuPart impls into OldMenuScreen impls.
+    for typ, open_brace, end, methods in reversed(list(_impl_blocks(text, "MenuPart"))):
+        screen_names = ("screen", "screen_draw", "screen_click", "screen_tooltip")
+        moves = [m for m in methods if m[0] in screen_names]
+        if not moves:
+            continue
+        screen_types[typ] = True
+        pieces = []
+        for name, start, brace, mend in reversed(moves):
+            # include leading indentation on the method's line
+            line_start = text.rfind("\n", 0, start) + 1
+            snippet = text[line_start:mend]
+            pieces.append((line_start, mend, snippet))
+        for start, mend, _ in pieces:
+            text = text[:start] + text[mend:]
+            end -= (mend - start)
+        block = "\n#[allow(dead_code)]\nimpl crate::starling_compat::OldMenuScreen for " + typ + " {\n"
+        for _, _, snippet in reversed(pieces):
+            block += snippet + "\n"
+        block += "}\n"
+        text = text[:end] + block + text[end:]
+    # Move menu_button from BlockEntityPart impls into the file's MenuPart impl.
+    for typ, open_brace, end, methods in reversed(list(_impl_blocks(text, "BlockEntityPart"))):
+        moves = [m for m in methods if m[0] in ("block_entity_ticks", "menu_button")]
+        if not moves:
+            continue
+        snippets = []
+        for name, start, brace, mend in reversed(moves):
+            line_start = text.rfind("\n", 0, start) + 1
+            snippet = text[line_start:mend]
+            snippets.append((name, line_start, mend, snippet))
+            text = text[:line_start] + text[mend:]
+            end -= (mend - line_start)
+        menu_buttons = [sn for name, _, _, sn in reversed(snippets) if name == "menu_button"]
+        if menu_buttons:
+            menu_impls = list(_impl_blocks(text, "MenuPart"))
+            if menu_impls:
+                _, _, mend, _ = menu_impls[0]
+                text = text[:mend - 1] + "\n" + "\n".join(menu_buttons) + "\n" + text[mend - 1:]
+            else:
+                text += "\n#[allow(dead_code)]\nimpl MenuPart for " + typ + " {\n" + "\n".join(menu_buttons) + "\n}\n"
+    if screen_types:
+        # Register a compat screen factory after each matching `r.menu_part(MENU, TYPE);`.
+        for typ in screen_types:
+            pat = re.compile(rf"(\b\w+\s*\.\s*menu_part\s*\(\s*([^,]+?)\s*,\s*{re.escape(typ)}\s*\)\s*;)")
+            text = pat.sub(
+                lambda m: m.group(1) + f"\n    let _ = {m.group(0).split('.')[0].strip()}.register_menu_screen({m.group(2)}, std::sync::Arc::new(crate::starling_compat::old_menu_screen_factory({typ})));",
+                text)
+    return text
+
+
 def clean_imports(text: str) -> str:
     """Remove repeated names in `use mod_api::{...}` lists after renamed imports collapse."""
     def fix(m):
@@ -304,10 +391,12 @@ def clean_imports(text: str) -> str:
                 cur.append(ch)
         if "".join(cur).strip():
             parts.append("".join(cur).strip())
+        removed = {"RunModCommandEvent", "GuiDraw", "Screen", "ScreenClickEvent", "ScreenDrawEvent",
+                   "ScreenEvent", "ScreenTooltipEvent", "MenuClosedEvent", "EntityTickListenedEvent"}
         seen, keep = set(), []
         for part in parts:
             key = " ".join(part.split())
-            if not key or key in seen:
+            if not key or key in seen or key in removed:
                 continue
             seen.add(key)
             keep.append(part)

@@ -581,7 +581,7 @@ def rewrite_legacy_hooks(text: str) -> str:
             edits.append((start, brace, new_head))
     for start, end, replacement in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
         body = body[:start] + replacement + body[end:]
-    text = re.sub(r"\baquatic::breathe\s*\(\s*event\s*\)", "aquatic::breathe(host, event)", text)
+    body = re.sub(r"\baquatic::breathe\s*\(\s*event\s*\)", "aquatic::breathe(host, event)", body)
     return text[:open_brace] + body + text[impl_end:]
 
 

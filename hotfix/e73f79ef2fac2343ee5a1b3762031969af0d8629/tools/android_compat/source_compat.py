@@ -347,7 +347,7 @@ def rewrite_legacy_parts(text: str) -> str:
         block += "}\n"
         text = text[:end] + block + text[end:]
     # Adapt old BlockEntityPart methods: keep their bodies as `__old_*` helpers and add new-shaped adapters.
-    text = re.sub(r"\bfn block_entity_tick(?=\(&self,\s*\w+\s*:\s*&mut\s+dyn\s+ServerHost)", "fn __old_block_entity_tick", text)
+    text = re.sub(r"\bfn block_entity_ticks?(?=\(&self,\s*\w+\s*:\s*&mut\s+dyn\s+ServerHost)", "fn __old_block_entity_tick", text)
     text = re.sub(r"\bfn menu_button(?=\(&self,\s*\w+\s*:\s*&mut\s+dyn\s+ServerHost)", "fn __old_menu_button", text)
     # Old `use_without_item(host, event)` becomes the new `use_without_item(HostSide, event)`.
     text = re.sub(r"(fn use_without_item\(&self,\s*)(\w+)(\s*:\s*)&mut\s+dyn\s+ServerHost",

@@ -347,8 +347,8 @@ def rewrite_legacy_parts(text: str) -> str:
         block += "}\n"
         text = text[:end] + block + text[end:]
     # Adapt old BlockEntityPart methods: keep their bodies as `__old_*` helpers and add new-shaped adapters.
-    text = text.replace("fn block_entity_ticks(", "fn __old_block_entity_tick(")
-    text = text.replace("fn menu_button(", "fn __old_menu_button(")
+    text = re.sub(r"\bfn block_entity_tick(?=\(&self,\s*\w+\s*:\s*&mut\s+dyn\s+ServerHost)", "fn __old_block_entity_tick", text)
+    text = re.sub(r"\bfn menu_button(?=\(&self,\s*\w+\s*:\s*&mut\s+dyn\s+ServerHost)", "fn __old_menu_button", text)
     # Old `use_without_item(host, event)` becomes the new `use_without_item(HostSide, event)`.
     text = re.sub(r"(fn use_without_item\(&self,\s*)(\w+)(\s*:\s*)&mut\s+dyn\s+ServerHost",
                   r"\1\2\3 HostSide", text)
@@ -825,7 +825,7 @@ def rewrite_bestiary_tick(text: str) -> str:
     if "pub fn tick(host: &mut dyn ServerHost, dimension: &str, entity: u32, kind: &str)" not in text:
         return text
     text = text.replace("pub fn tick(host: &mut dyn ServerHost, dimension: &str, entity: u32, kind: &str)",
-                        "pub fn tick(host: &mut dyn ServerHost, dimension: &str, entity: crate::EntityRef, kind: String)")
+                        "pub fn tick(host: &mut dyn ServerHost, dimension: &str, entity: mod_api::EntityRef, kind: String)")
     text = text.replace("ticks.entry(entity)", "ticks.entry(entity.id())")
     text = text.replace("if !(species.wild)(entity) {", "if !(species.wild)(entity.id()) {")
     text = text.replace("colours::look(entity)", "colours::look(entity.id())")
